@@ -80,8 +80,13 @@
       cursor: pointer;
       font-family: inherit;
     }
+    button.secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     canvas {
       background: #0a1117;
       border: 1px solid var(--border);
@@ -89,16 +94,70 @@
       padding: 8px;
       margin-top: 10px;
     }
+    /* Settings panel */
+    .settings-panel {
+      display: none;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 16px;
+      background: #0a1117;
+    }
+    .settings-panel.open { display: block; }
+    .field { margin-bottom: 10px; }
+    .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; }
+    .field input {
+      width: 100%;
+      padding: 8px;
+      background: #070b0f;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>FOREX SCANNER // not financial advice</h1>
-    <div class="sub">Twelve Data · batch price scan · alert log · auto-scan</div>
+    <div class="sub">Twelve Data · exchange rate scan · alert log · auto-scan</div>
 
     <div class="row">
       <button id="scanBtn">RUN SCAN</button>
+      <button id="settingsBtn" class="secondary">SETTINGS</button>
       <span id="status" class="sub">idle</span>
+    </div>
+
+    <!-- Settings Panel -->
+    <div id="settingsPanel" class="settings-panel">
+      <h2 style="font-size:13px;margin:0 0 10px;">SETTINGS</h2>
+      <div class="field">
+        <label>Twelve Data API Key (current: <span id="currentKey">not set</span>)</label>
+        <input id="setApiKey" type="password" placeholder="Paste new API key to change" />
+      </div>
+      <div class="field">
+        <label>API Base URL</label>
+        <input id="setApiBase" type="text" />
+      </div>
+      <div class="field">
+        <label>Pairs (comma separated)</label>
+        <input id="setPairs" type="text" />
+      </div>
+      <div class="field">
+        <label>Alert Threshold %</label>
+        <input id="setThreshold" type="number" step="0.01" />
+      </div>
+      <div class="field">
+        <label>Alert Cooldown (minutes)</label>
+        <input id="setCooldown" type="number" step="1" />
+      </div>
+      <div class="field">
+        <label>Scan Interval (minutes, applies after restart)</label>
+        <input id="setInterval" type="number" step="1" />
+      </div>
+      <button id="saveSettingsBtn">SAVE SETTINGS</button>
+      <span id="settingsStatus" class="sub" style="margin-left:10px;"></span>
     </div>
 
     <div class="grid">
@@ -125,11 +184,64 @@
 
   <script>
     const scanBtn = document.getElementById("scanBtn");
+    const settingsBtn = document.getElementById("settingsBtn");
+    const settingsPanel = document.getElementById("settingsPanel");
+    const saveSettingsBtn = document.getElementById("saveSettingsBtn");
+    const settingsStatus = document.getElementById("settingsStatus");
     const statusEl = document.getElementById("status");
     let chart;
 
     function fmtTime(iso) { return new Date(iso).toLocaleString(); }
     function badge(dir) { return `<span class="badge ${dir}">${dir}</span>`; }
+
+    async function loadSettings() {
+      try {
+        const res = await fetch("/api/settings");
+        const s = await res.json();
+        document.getElementById("currentKey").textContent = s.apiKeySet ? s.apiKeyMasked : "not set";
+        document.getElementById("setApiBase").value = s.apiBase || "";
+        document.getElementById("setPairs").value = (s.pairs || []).join(", ");
+        document.getElementById("setThreshold").value = s.thresholdPct;
+        document.getElementById("setCooldown").value = s.cooldownMin;
+        document.getElementById("setInterval").value = s.scanIntervalMin;
+      } catch (err) {
+        console.error("Failed to load settings", err);
+      }
+    }
+
+    settingsBtn.addEventListener("click", () => {
+      settingsPanel.classList.toggle("open");
+      if (settingsPanel.classList.contains("open")) loadSettings();
+    });
+
+    saveSettingsBtn.addEventListener("click", async () => {
+      settingsStatus.textContent = "saving...";
+      try {
+        const payload = {
+          apiBase: document.getElementById("setApiBase").value.trim(),
+          pairs: document.getElementById("setPairs").value.split(",").map(p => p.trim()).filter(Boolean),
+          thresholdPct: Number(document.getElementById("setThreshold").value),
+          cooldownMin: Number(document.getElementById("setCooldown").value),
+          scanIntervalMin: Number(document.getElementById("setInterval").value)
+        };
+        const newKey = document.getElementById("setApiKey").value.trim();
+        if (newKey) payload.apiKey = newKey;
+
+        const res = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error("Save failed");
+
+        document.getElementById("setApiKey").value = "";
+        settingsStatus.textContent = "saved";
+        await loadSettings();
+      } catch (err) {
+        settingsStatus.textContent = "error: " + err.message;
+      }
+    });
 
     function renderChart(alerts) {
       const ctx = document.getElementById("alertChart");
@@ -207,6 +319,7 @@
     }
 
     scanBtn.addEventListener("click", runScan);
+    loadSettings();
     runScan();
   </script>
 </body>
