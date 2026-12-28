@@ -9,8 +9,9 @@ import pg from "pg";
 dotenv.config();
 
 const app = express();
+app.use(express.json());
+
 const PORT = process.env.PORT || 3000;
-const API_KEY = process.env.FOREX_API_KEY;
 const API_BASE = process.env.FOREX_API_BASE || "https://api.twelvedata.com";
 const SCAN_INTERVAL_MIN = Number(process.env.SCAN_INTERVAL_MINUTES || 30);
 const THRESHOLD_PCT = Number(process.env.ALERT_THRESHOLD_PCT || 0.25);
@@ -18,8 +19,9 @@ const COOLDOWN_MIN = Number(process.env.ALERT_COOLDOWN_MINUTES || 30);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ALERTS_FILE = path.join(__dirname, "alerts.json");
+const SETTINGS_FILE = path.join(__dirname, "settings.json");
 
-const PAIRS = [
+const DEFAULT_PAIRS = [
   "EUR/USD",
   "GBP/USD",
   "USD/JPY",
@@ -27,7 +29,30 @@ const PAIRS = [
   "USD/CAD"
 ];
 
-// ---------- Storage ----------
+// ---------- Runtime Settings ----------
+let runtimeSettings = {
+  apiKey: process.env.FOREX_API_KEY || "",
+  apiBase: API_BASE,
+  pairs: DEFAULT_PAIRS,
+  thresholdPct: THRESHOLD_PCT,
+  cooldownMin: COOLDOWN_MIN,
+  scanIntervalMin: SCAN_INTERVAL_MIN
+};
+
+if (fs.existsSync(SETTINGS_FILE)) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8"));
+    runtimeSettings = { ...runtimeSettings, ...saved };
+  } catch {
+    // ignore corrupted file
+  }
+}
+
+function saveSettingsToDisk() {
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(runtimeSettings, null, 2));
+}
+
+// ---------- Storage (Postgres / File) ----------
 let pool = null;
 if (process.env.DATABASE_URL) {
   pool = new pg.Pool({
@@ -88,12 +113,13 @@ async function getAlerts(limit = 100) {
 
 // ---------- Twelve Data exchange rate fetch ----------
 async function getPricesBatch(pairs) {
-  if (!API_KEY) throw new Error("FOREX_API_KEY is not set");
+  const apiKey = runtimeSettings.apiKey;
+  if (!apiKey) throw new Error("API key is not set. Add it in Settings.");
 
   const out = {};
 
   for (const pair of pairs) {
-    const url = `${API_BASE}/exchange_rate?symbol=${encodeURIComponent(pair)}&apikey=${API_KEY}`;
+    const url = `${runtimeSettings.apiBase}/exchange_rate?symbol=${encodeURIComponent(pair)}&apikey=${apiKey}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error(`Twelve Data HTTP ${res.status}`);
     const data = await res.json();
@@ -106,7 +132,6 @@ async function getPricesBatch(pairs) {
       throw new Error(data.message || `Twelve Data error ${data.code}`);
     }
 
-    // Small delay to respect free-tier 8 credits/minute limit
     await new Promise(r => setTimeout(r, 200));
   }
 
@@ -118,20 +143,21 @@ const lastPrices = {};
 const lastAlertTime = {};
 
 async function scanPairs() {
+  const pairs = runtimeSettings.pairs;
   const results = [];
 
   let prices;
   try {
-    prices = await getPricesBatch(PAIRS);
+    prices = await getPricesBatch(pairs);
   } catch (err) {
-    return PAIRS.map(pair => ({
+    return pairs.map(pair => ({
       pair,
       error: err.message,
       time: new Date().toISOString()
     }));
   }
 
-  for (const pair of PAIRS) {
+  for (const pair of pairs) {
     const price = prices[pair];
     if (!price) {
       results.push({
@@ -148,8 +174,8 @@ async function scanPairs() {
 
     if (prev) {
       pctMove = ((price - prev) / prev) * 100;
-      if (pctMove >= THRESHOLD_PCT) direction = "BULL";
-      else if (pctMove <= -THRESHOLD_PCT) direction = "BEAR";
+      if (pctMove >= runtimeSettings.thresholdPct) direction = "BULL";
+      else if (pctMove <= -runtimeSettings.thresholdPct) direction = "BEAR";
     }
 
     lastPrices[pair] = price;
@@ -165,7 +191,7 @@ async function scanPairs() {
 
     if (direction !== "FLAT") {
       const now = Date.now();
-      const cooldownMs = COOLDOWN_MIN * 60 * 1000;
+      const cooldownMs = runtimeSettings.cooldownMin * 60 * 1000;
       if (!lastAlertTime[pair] || now - lastAlertTime[pair] > cooldownMs) {
         await saveAlert({
           pair,
@@ -184,6 +210,48 @@ async function scanPairs() {
 
 // ---------- Routes ----------
 app.use(express.static(path.join(__dirname, "public")));
+
+app.get("/api/settings", (req, res) => {
+  res.json({
+    apiKeySet: Boolean(runtimeSettings.apiKey),
+    apiKeyMasked: runtimeSettings.apiKey
+      ? runtimeSettings.apiKey.slice(0, 4) + "..." + runtimeSettings.apiKey.slice(-4)
+      : "",
+    apiBase: runtimeSettings.apiBase,
+    pairs: runtimeSettings.pairs,
+    thresholdPct: runtimeSettings.thresholdPct,
+    cooldownMin: runtimeSettings.cooldownMin,
+    scanIntervalMin: runtimeSettings.scanIntervalMin
+  });
+});
+
+app.post("/api/settings", (req, res) => {
+  const body = req.body || {};
+
+  if (typeof body.apiKey === "string" && body.apiKey.trim() !== "") {
+    runtimeSettings.apiKey = body.apiKey.trim();
+  }
+  if (typeof body.apiBase === "string" && body.apiBase.trim() !== "") {
+    runtimeSettings.apiBase = body.apiBase.trim().replace(/\/+$/, "");
+  }
+  if (Array.isArray(body.pairs) && body.pairs.length > 0) {
+    runtimeSettings.pairs = body.pairs
+      .map(p => String(p).trim().toUpperCase())
+      .filter(Boolean);
+  }
+  if (!Number.isNaN(Number(body.thresholdPct)) && body.thresholdPct !== undefined) {
+    runtimeSettings.thresholdPct = Number(body.thresholdPct);
+  }
+  if (!Number.isNaN(Number(body.cooldownMin)) && body.cooldownMin !== undefined) {
+    runtimeSettings.cooldownMin = Number(body.cooldownMin);
+  }
+  if (!Number.isNaN(Number(body.scanIntervalMin)) && body.scanIntervalMin !== undefined) {
+    runtimeSettings.scanIntervalMin = Number(body.scanIntervalMin);
+  }
+
+  saveSettingsToDisk();
+  res.json({ ok: true });
+});
 
 app.get("/api/scan", async (req, res) => {
   try {
@@ -219,4 +287,4 @@ initDb()
 
 setInterval(() => {
   scanPairs().catch(err => console.error("Auto-scan error:", err.message));
-}, SCAN_INTERVAL_MIN * 60 * 1000);
+}, runtimeSettings.scanIntervalMin * 60 * 1000);
