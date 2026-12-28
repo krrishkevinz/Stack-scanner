@@ -94,7 +94,6 @@
       padding: 8px;
       margin-top: 10px;
     }
-    /* Settings panel */
     .settings-panel {
       display: none;
       border: 1px solid var(--border);
@@ -121,7 +120,7 @@
 <body>
   <div class="wrap">
     <h1>FOREX SCANNER // not financial advice</h1>
-    <div class="sub">Twelve Data · exchange rate scan · alert log · auto-scan</div>
+    <div class="sub">Twelve Data · time-series scan · alert log · auto-scan</div>
 
     <div class="row">
       <button id="scanBtn">RUN SCAN</button>
@@ -129,7 +128,6 @@
       <span id="status" class="sub">idle</span>
     </div>
 
-    <!-- Settings Panel -->
     <div id="settingsPanel" class="settings-panel">
       <h2 style="font-size:13px;margin:0 0 10px;">SETTINGS</h2>
       <div class="field">
@@ -143,6 +141,10 @@
       <div class="field">
         <label>Pairs (comma separated)</label>
         <input id="setPairs" type="text" />
+      </div>
+      <div class="field">
+        <label>Time Frame (minutes ago to compare)</label>
+        <input id="setTimeframe" type="number" step="1" min="1" />
       </div>
       <div class="field">
         <label>Alert Threshold %</label>
@@ -201,6 +203,7 @@
         document.getElementById("currentKey").textContent = s.apiKeySet ? s.apiKeyMasked : "not set";
         document.getElementById("setApiBase").value = s.apiBase || "";
         document.getElementById("setPairs").value = (s.pairs || []).join(", ");
+        document.getElementById("setTimeframe").value = s.timeframeMinutes || 5;
         document.getElementById("setThreshold").value = s.thresholdPct;
         document.getElementById("setCooldown").value = s.cooldownMin;
         document.getElementById("setInterval").value = s.scanIntervalMin;
@@ -220,6 +223,7 @@
         const payload = {
           apiBase: document.getElementById("setApiBase").value.trim(),
           pairs: document.getElementById("setPairs").value.split(",").map(p => p.trim()).filter(Boolean),
+          timeframeMinutes: Number(document.getElementById("setTimeframe").value),
           thresholdPct: Number(document.getElementById("setThreshold").value),
           cooldownMin: Number(document.getElementById("setCooldown").value),
           scanIntervalMin: Number(document.getElementById("setInterval").value)
