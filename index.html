@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Forex Scanner</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root {
+      --bg: #070b0f;
+      --panel: #0c141b;
+      --border: #1e3a2f;
+      --green: #35ff9a;
+      --red: #ff4d5e;
+      --amber: #ffb84d;
+      --muted: #6b7c85;
+      --text: #e6f1ec;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 16px;
+    }
+    .wrap {
+      max-width: 1100px;
+      margin: 0 auto;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 0 30px rgba(53,255,154,0.15);
+      background: var(--panel);
+      padding: 18px;
+    }
+    h1 { font-size: 16px; letter-spacing: 1px; margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      background: #0a1117;
+    }
+    .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .value { font-size: 22px; font-weight: 700; margin-top: 6px; }
+    .green { color: var(--green); }
+    .red { color: var(--red); }
+    .amber { color: var(--amber); }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td {
+      text-align: left;
+      padding: 8px 6px;
+      border-bottom: 1px solid #142128;
+      font-size: 12px;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .badge.BULL { background: rgba(53,255,154,0.12); color: var(--green); border: 1px solid var(--green); }
+    .badge.BEAR { background: rgba(255,77,94,0.12); color: var(--red); border: 1px solid var(--red); }
+    .badge.FLAT { background: rgba(107,124,133,0.12); color: var(--muted); border: 1px solid var(--muted); }
+    button {
+      background: var(--green);
+      color: #04110a;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+    canvas {
+      background: #0a1117;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>FOREX SCANNER // not financial advice</h1>
+    <div class="sub">Twelve Data · batch price scan · alert log · auto-scan</div>
+
+    <div class="row">
+      <button id="scanBtn">RUN SCAN</button>
+      <span id="status" class="sub">idle</span>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="label">Pairs scanned</div><div class="value" id="count">0</div></div>
+      <div class="card"><div class="label">Bull alerts</div><div class="value green" id="bulls">0</div></div>
+      <div class="card"><div class="label">Bear alerts</div><div class="value red" id="bears">0</div></div>
+      <div class="card"><div class="label">Logged alerts</div><div class="value amber" id="logged">0</div></div>
+    </div>
+
+    <canvas id="alertChart" height="120"></canvas>
+
+    <h2 style="font-size:13px;margin:12px 0 4px;">LATEST SCAN</h2>
+    <table>
+      <thead><tr><th>Pair</th><th>Price</th><th>Move %</th><th>Direction</th><th>Time</th></tr></thead>
+      <tbody id="scanBody"></tbody>
+    </table>
+
+    <h2 style="font-size:13px;margin:18px 0 4px;">ALERT LOG</h2>
+    <table>
+      <thead><tr><th>Pair</th><th>Direction</th><th>Price</th><th>Move %</th><th>Time</th></tr></thead>
+      <tbody id="alertBody"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const scanBtn = document.getElementById("scanBtn");
+    const statusEl = document.getElementById("status");
+    let chart;
+
+    function fmtTime(iso) { return new Date(iso).toLocaleString(); }
+    function badge(dir) { return `<span class="badge ${dir}">${dir}</span>`; }
+
+    function renderChart(alerts) {
+      const ctx = document.getElementById("alertChart");
+      const recent = alerts.slice(0, 20).reverse();
+      const labels = recent.map(a => a.pair);
+      const data = recent.map(a => a.pctMove);
+
+      if (chart) chart.destroy();
+      chart = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels,
+          datasets: [{
+            label: "Move %",
+            data,
+            backgroundColor: data.map(v => v >= 0 ? "#35ff9a" : "#ff4d5e")
+          }]
+        },
+        options: {
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { ticks: { color: "#6b7c85" }, grid: { color: "#142128" } },
+            y: { ticks: { color: "#6b7c85" }, grid: { color: "#142128" } }
+          }
+        }
+      });
+    }
+
+    async function runScan() {
+      scanBtn.disabled = true;
+      statusEl.textContent = "scanning...";
+      try {
+        const res = await fetch("/api/scan");
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+
+        const results = data.results || [];
+        const alerts = data.alerts || [];
+
+        document.getElementById("count").textContent = results.length;
+        document.getElementById("bulls").textContent = results.filter(r => r.direction === "BULL").length;
+        document.getElementById("bears").textContent = results.filter(r => r.direction === "BEAR").length;
+        document.getElementById("logged").textContent = alerts.length;
+
+        document.getElementById("scanBody").innerHTML = results.map(r => {
+          if (r.error) {
+            return `<tr><td>${r.pair}</td><td colspan="4" class="red">${r.error}</td></tr>`;
+          }
+          return `<tr>
+            <td>${r.pair}</td>
+            <td>${r.price}</td>
+            <td>${r.pctMove}%</td>
+            <td>${badge(r.direction)}</td>
+            <td>${fmtTime(r.time)}</td>
+          </tr>`;
+        }).join("");
+
+        document.getElementById("alertBody").innerHTML = alerts.map(a => `
+          <tr>
+            <td>${a.pair}</td>
+            <td>${badge(a.direction)}</td>
+            <td>${a.price}</td>
+            <td>${a.pctMove}%</td>
+            <td>${fmtTime(a.time)}</td>
+          </tr>
+        `).join("");
+
+        renderChart(alerts);
+        statusEl.textContent = "done";
+      } catch (err) {
+        statusEl.textContent = "error: " + err.message;
+      } finally {
+        scanBtn.disabled = false;
+      }
+    }
+
+    scanBtn.addEventListener("click", runScan);
+    runScan();
+  </script>
+</body>
+</html>
