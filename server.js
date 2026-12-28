@@ -86,32 +86,28 @@ async function getAlerts(limit = 100) {
   return memoryAlerts.slice(0, limit);
 }
 
-// ---------- Twelve Data batch price fetch ----------
+// ---------- Twelve Data exchange rate fetch ----------
 async function getPricesBatch(pairs) {
   if (!API_KEY) throw new Error("FOREX_API_KEY is not set");
 
-  const symbolParam = pairs.join(",");
-  const url = `${API_BASE}/price?symbol=${encodeURIComponent(symbolParam)}&apikey=${API_KEY}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Twelve Data HTTP ${res.status}`);
-  const data = await res.json();
-
   const out = {};
 
-  if (data.price && pairs.length === 1) {
-    const n = parseFloat(data.price);
-    if (!Number.isNaN(n)) out[pairs[0]] = n;
-    return out;
-  }
-
   for (const pair of pairs) {
-    const entry = data[pair];
-    if (entry && entry.price) {
-      const n = parseFloat(entry.price);
-      if (!Number.isNaN(n)) out[pair] = n;
-    } else if (entry && entry.code) {
-      console.error(`Twelve Data error for ${pair}: ${entry.message}`);
+    const url = `${API_BASE}/exchange_rate?symbol=${encodeURIComponent(pair)}&apikey=${API_KEY}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Twelve Data HTTP ${res.status}`);
+    const data = await res.json();
+
+    const rate = parseFloat(data.rate);
+    if (!Number.isNaN(rate)) {
+      out[pair] = rate;
+    } else if (data.code) {
+      console.error(`Twelve Data error for ${pair}: ${data.message}`);
+      throw new Error(data.message || `Twelve Data error ${data.code}`);
     }
+
+    // Small delay to respect free-tier 8 credits/minute limit
+    await new Promise(r => setTimeout(r, 200));
   }
 
   return out;
