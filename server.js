@@ -36,23 +36,22 @@ let runtimeSettings = {
   pairs: DEFAULT_PAIRS,
   thresholdPct: THRESHOLD_PCT,
   cooldownMin: COOLDOWN_MIN,
-  scanIntervalMin: SCAN_INTERVAL_MIN
+  scanIntervalMin: SCAN_INTERVAL_MIN,
+  timeframeMinutes: 5
 };
 
 if (fs.existsSync(SETTINGS_FILE)) {
   try {
     const saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8"));
     runtimeSettings = { ...runtimeSettings, ...saved };
-  } catch {
-    // ignore corrupted file
-  }
+  } catch {}
 }
 
 function saveSettingsToDisk() {
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(runtimeSettings, null, 2));
 }
 
-// ---------- Storage (Postgres / File) ----------
+// ---------- Storage ----------
 let pool = null;
 if (process.env.DATABASE_URL) {
   pool = new pg.Pool({
@@ -111,98 +110,89 @@ async function getAlerts(limit = 100) {
   return memoryAlerts.slice(0, limit);
 }
 
-// ---------- Twelve Data exchange rate fetch ----------
-async function getPricesBatch(pairs) {
+// ---------- Twelve Data time_series fetch ----------
+async function getPriceChange(pair) {
   const apiKey = runtimeSettings.apiKey;
   if (!apiKey) throw new Error("API key is not set. Add it in Settings.");
 
-  const out = {};
+  const interval = "1min";
+  const outputsize = Math.max(2, runtimeSettings.timeframeMinutes + 1);
 
-  for (const pair of pairs) {
-    const url = `${runtimeSettings.apiBase}/exchange_rate?symbol=${encodeURIComponent(pair)}&apikey=${apiKey}`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Twelve Data HTTP ${res.status}`);
-    const data = await res.json();
+  const url =
+    `${runtimeSettings.apiBase}/time_series` +
+    `?symbol=${encodeURIComponent(pair)}` +
+    `&interval=${interval}` +
+    `&outputsize=${outputsize}` +
+    `&apikey=${apiKey}`;
 
-    const rate = parseFloat(data.rate);
-    if (!Number.isNaN(rate)) {
-      out[pair] = rate;
-    } else if (data.code) {
-      console.error(`Twelve Data error for ${pair}: ${data.message}`);
-      throw new Error(data.message || `Twelve Data error ${data.code}`);
-    }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Twelve Data HTTP ${res.status}`);
+  const data = await res.json();
 
-    await new Promise(r => setTimeout(r, 200));
+  if (!data.values || !Array.isArray(data.values) || data.values.length === 0) {
+    if (data.code) throw new Error(data.message || `Twelve Data error ${data.code}`);
+    throw new Error(`No time_series data for ${pair}`);
   }
 
-  return out;
+  const latest = parseFloat(data.values[0].close);
+  const idx = Math.min(runtimeSettings.timeframeMinutes, data.values.length - 1);
+  const earlier = parseFloat(data.values[idx].close);
+
+  if (Number.isNaN(latest) || Number.isNaN(earlier)) {
+    throw new Error(`Bad close prices for ${pair}`);
+  }
+
+  const pctMove = ((latest - earlier) / earlier) * 100;
+  return { price: latest, pctMove: Number(pctMove.toFixed(4)) };
 }
 
 // ---------- Scan ----------
-const lastPrices = {};
 const lastAlertTime = {};
 
 async function scanPairs() {
   const pairs = runtimeSettings.pairs;
   const results = [];
 
-  let prices;
-  try {
-    prices = await getPricesBatch(pairs);
-  } catch (err) {
-    return pairs.map(pair => ({
-      pair,
-      error: err.message,
-      time: new Date().toISOString()
-    }));
-  }
-
   for (const pair of pairs) {
-    const price = prices[pair];
-    if (!price) {
-      results.push({
-        pair,
-        error: "No price returned",
-        time: new Date().toISOString()
-      });
-      continue;
-    }
+    try {
+      const { price, pctMove } = await getPriceChange(pair);
 
-    const prev = lastPrices[pair];
-    let pctMove = 0;
-    let direction = "FLAT";
-
-    if (prev) {
-      pctMove = ((price - prev) / prev) * 100;
+      let direction = "FLAT";
       if (pctMove >= runtimeSettings.thresholdPct) direction = "BULL";
       else if (pctMove <= -runtimeSettings.thresholdPct) direction = "BEAR";
-    }
 
-    lastPrices[pair] = price;
+      const result = {
+        pair,
+        price,
+        pctMove,
+        direction,
+        time: new Date().toISOString()
+      };
+      results.push(result);
 
-    const result = {
-      pair,
-      price,
-      pctMove: Number(pctMove.toFixed(4)),
-      direction,
-      time: new Date().toISOString()
-    };
-    results.push(result);
-
-    if (direction !== "FLAT") {
-      const now = Date.now();
-      const cooldownMs = runtimeSettings.cooldownMin * 60 * 1000;
-      if (!lastAlertTime[pair] || now - lastAlertTime[pair] > cooldownMs) {
-        await saveAlert({
-          pair,
-          direction,
-          price,
-          pctMove: result.pctMove,
-          time: result.time
-        });
-        lastAlertTime[pair] = now;
+      if (direction !== "FLAT") {
+        const now = Date.now();
+        const cooldownMs = runtimeSettings.cooldownMin * 60 * 1000;
+        if (!lastAlertTime[pair] || now - lastAlertTime[pair] > cooldownMs) {
+          await saveAlert({
+            pair,
+            direction,
+            price,
+            pctMove,
+            time: result.time
+          });
+          lastAlertTime[pair] = now;
+        }
       }
+    } catch (err) {
+      results.push({
+        pair,
+        error: err.message,
+        time: new Date().toISOString()
+      });
     }
+
+    await new Promise(r => setTimeout(r, 200));
   }
 
   return results;
@@ -221,7 +211,8 @@ app.get("/api/settings", (req, res) => {
     pairs: runtimeSettings.pairs,
     thresholdPct: runtimeSettings.thresholdPct,
     cooldownMin: runtimeSettings.cooldownMin,
-    scanIntervalMin: runtimeSettings.scanIntervalMin
+    scanIntervalMin: runtimeSettings.scanIntervalMin,
+    timeframeMinutes: runtimeSettings.timeframeMinutes
   });
 });
 
@@ -247,6 +238,9 @@ app.post("/api/settings", (req, res) => {
   }
   if (!Number.isNaN(Number(body.scanIntervalMin)) && body.scanIntervalMin !== undefined) {
     runtimeSettings.scanIntervalMin = Number(body.scanIntervalMin);
+  }
+  if (!Number.isNaN(Number(body.timeframeMinutes)) && body.timeframeMinutes !== undefined) {
+    runtimeSettings.timeframeMinutes = Math.max(1, Number(body.timeframeMinutes));
   }
 
   saveSettingsToDisk();
