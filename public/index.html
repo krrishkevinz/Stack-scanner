@@ -550,7 +550,7 @@ showGate('Please log in again.');
 throw new Error('Login required.');
 }
 if(response.status===422){
-return {noSetup:true,message:data.error||'No qualifying setup'};
+return {noSetup:true,message:data.error||'No qualifying setup',blocked:Boolean(data.blocked),reason:data.reason||data.error};
 }
 if(!response.ok){
 throw new Error(data.error||'Signal request failed: '+response.status);
@@ -624,7 +624,7 @@ try{
 const data=await requestSignal(pair);
 if(data.noSetup){
 if(!isAuto){
-resetSignalUI(data.blocked?'Signal blocked by filter':undefined);
+resetSignalUI(data.blocked?(data.reason||data.message||'Signal blocked by filter'):undefined);
 stopExpiryTimer();
 expiryEndsAt=0;
 $('expiryBar').classList.remove('expired');
@@ -708,7 +708,7 @@ checked++;
 
 if(data.noSetup){
 $('allResults').insertAdjacentHTML('beforeend',`
-<div class="reading"><div class="ricon">—</div><div><b>${escapeHTML(symbol)}</b><small>No qualifying setup</small></div></div>`);
+<div class="reading"><div class="ricon">—</div><div><b>${escapeHTML(symbol)}</b><small>${escapeHTML(data.message||'No qualifying setup')}</small></div></div>`);
 }else if(data.signal==='BUY'||data.signal==='SELL'){
 found++;
 $('allResults').insertAdjacentHTML('beforeend',`
