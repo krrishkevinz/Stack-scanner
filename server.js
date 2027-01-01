@@ -1,20 +1,120 @@
 import express from "express";
 import cors from "cors";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const app = express();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const PUBLIC_DIR = path.join(__dirname, "public");
 
+app.disable("x-powered-by");
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
-app.use(express.static(__dirname));
 
-// CHANGE THIS PASSWORD
-const APP_PASSWORD = process.env.APP_PASSWORD || "mysecret1212";
+// Only the files in ./public are served. server.js and package.json are not public.
+app.use(express.static(PUBLIC_DIR, { index: false }));
 
+// ---------------------------------------------------------------------------
+// Config from environment
+// ---------------------------------------------------------------------------
+const APP_PASSWORD = process.env.APP_PASSWORD || "";
+if (!APP_PASSWORD) {
+  console.warn("WARNING: APP_PASSWORD is not set. Login is disabled until it is set in the environment.");
+}
+const SERVER_API_KEY = String(process.env.TWELVE_DATA_API_KEY || "").trim();
+const TELEGRAM_BOT_TOKEN = String(process.env.TELEGRAM_BOT_TOKEN || "").trim();
+const TELEGRAM_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || "").trim();
+const SCAN_INTERVAL_MINUTES = Math.max(5, Number(process.env.SCAN_INTERVAL_MINUTES) || 15);
+const SCAN_TIMEFRAMES = String(process.env.SCAN_TIMEFRAMES || "15min,1h")
+  .split(",").map(s => s.trim()).filter(Boolean);
+const SCAN_PAIRS = String(process.env.SCAN_PAIRS || "EUR/USD,GBP/USD,USD/CHF,USD/CAD,AUD/USD,NZD/USD,EUR/JPY,GBP/JPY")
+  .split(",").map(s => s.trim()).filter(Boolean);
+const ATR_SL_MULTIPLIER = Number(process.env.ATR_SL_MULTIPLIER) > 0 ? Number(process.env.ATR_SL_MULTIPLIER) : 1.5;
+const REWARD_RISK = 2; // TP distance = 2 x SL distance
+const NEWS_FILTER_ENABLED = String(process.env.NEWS_FILTER || "on").toLowerCase() !== "off";
+const SESSION_FILTER_ENABLED = String(process.env.SESSION_FILTER || "on").toLowerCase() !== "off";
+const NEWS_WINDOW_MIN = 30;
+
+// ---------------------------------------------------------------------------
+// Login / sessions
+// ---------------------------------------------------------------------------
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const sessions = new Map(); // token -> expiry timestamp
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a)).digest();
+  const hb = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function newSession() {
+  const token = crypto.randomBytes(32).toString("hex");
+  sessions.set(token, Date.now() + SESSION_TTL_MS);
+  return token;
+}
+
+function validSession(token) {
+  if (!token) return false;
+  const exp = sessions.get(token);
+  if (!exp) return false;
+  if (exp < Date.now()) {
+    sessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+const loginFails = new Map();
+
+function loginBlocked(ip) {
+  const rec = loginFails.get(ip);
+  if (!rec) return false;
+  if (Date.now() - rec.start > LOGIN_WINDOW_MS) {
+    loginFails.delete(ip);
+    return false;
+  }
+  return rec.count >= LOGIN_MAX_FAILS;
+}
+
+function recordLoginFail(ip) {
+  const rec = loginFails.get(ip);
+  if (!rec || Date.now() - rec.start > LOGIN_WINDOW_MS) {
+    loginFails.set(ip, { start: Date.now(), count: 1 });
+  } else {
+    rec.count++;
+  }
+}
+
+function bearer(req) {
+  const header = String(req.headers.authorization || "");
+  return header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+}
+
+function requireAuth(req, res, next) {
+  if (!validSession(bearer(req))) {
+    return res.status(401).json({ error: "Login required", loginRequired: true });
+  }
+  next();
+}
+
+// ---------------------------------------------------------------------------
+// Indicators and the signal rule
+// ---------------------------------------------------------------------------
 const TIMEFRAMES = ["1min", "5min", "15min", "30min", "1h", "4h", "1day"];
+const TF_MINUTES = { "1min": 1, "5min": 5, "15min": 15, "30min": 30, "1h": 60, "4h": 240, "1day": 1440 };
+const LOOKBACK = 100; // candles analysed per timeframe (same live and in backtest)
+const SYMBOL_RE = /^[A-Z0-9]{2,10}\/[A-Z0-9]{2,10}$/;
+
+function normaliseSymbol(value) {
+  const s = String(value || "").trim().toUpperCase().replace(/\s+/g, "");
+  if (SYMBOL_RE.test(s)) return s;
+  if (/^[A-Z]{6}$/.test(s)) return s.slice(0, 3) + "/" + s.slice(3);
+  return null;
+}
 
 function ema(values, period) {
   if (!values.length) return 0;
@@ -51,22 +151,24 @@ function wilderRsi(values, period = 14) {
   return 100 - 100 / (1 + rs);
 }
 
-function getPipValue(symbol) {
+function pipSize(symbol) {
   const s = symbol.toUpperCase();
   if (s.includes("JPY")) return 0.01;
-  if (s.includes("XAU") || s.includes("BTC")) return 0;
+  if (s.startsWith("XAU")) return 0.1;
   return 0.0001;
 }
 
-function getTargetPips(timeframe) {
-  if (timeframe === "1min" || timeframe === "5min") return { tp: 20, sl: 10 };
-  if (timeframe === "15min" || timeframe === "30min") return { tp: 30, sl: 15 };
-  if (timeframe === "1h") return { tp: 40, sl: 20 };
-  return { tp: 50, sl: 25 };
+function pricePrecision(price, symbol) {
+  if (symbol && symbol.toUpperCase().includes("JPY")) return 3;
+  if (price > 500) return 2;
+  if (price > 50) return 3;
+  if (price > 5) return 4;
+  return 5;
 }
 
-function analyse(candles, symbol = "EUR/USD") {
-  const data = [...candles].reverse();
+// candlesNewestFirst: array as returned by Twelve Data (latest first).
+function analyse(candlesNewestFirst) {
+  const data = [...candlesNewestFirst].reverse();
   const closes = data.map(c => Number(c.close));
   const highs = data.map(c => Number(c.high));
   const lows = data.map(c => Number(c.low));
@@ -122,291 +224,799 @@ function analyse(candles, symbol = "EUR/USD") {
   };
 }
 
-async function getCandles(symbol, interval, apiKey) {
+// The live rule: selected TF points one way AND at least 3 of the 7 TFs agree.
+function combineRule(directions, selected) {
+  const buys = directions.filter(d => d.direction === "BUY").length;
+  const sells = directions.filter(d => d.direction === "SELL").length;
+  const mixed = directions.filter(d => d.direction === "MIXED").length;
+  const sel = directions.find(d => d.timeframe === selected);
+  let signal = "NO SETUP";
+  if (sel && sel.direction === "BUY" && buys >= 3) signal = "BUY";
+  else if (sel && sel.direction === "SELL" && sells >= 3) signal = "SELL";
+  return { signal, buys, sells, mixed, selectedDirection: sel ? sel.direction : "MIXED" };
+}
+
+// ---------------------------------------------------------------------------
+// Candle time helpers (all requests ask Twelve Data for UTC timestamps)
+// ---------------------------------------------------------------------------
+function parseUtc(dt) {
+  const s = String(dt).trim();
+  const iso = s.length === 10 ? s + "T00:00:00Z" : s.replace(" ", "T") + "Z";
+  return Date.parse(iso);
+}
+
+function tfMs(tf) {
+  return TF_MINUTES[tf] * 60 * 1000;
+}
+
+// Adds open time (t) and close time (closeT) in ms. Input newest first, output oldest first.
+function toChronological(values, tf) {
+  const out = values.map(c => {
+    const t = parseUtc(c.datetime);
+    return {
+      t,
+      closeT: t + tfMs(tf),
+      datetime: c.datetime,
+      open: Number(c.open),
+      high: Number(c.high),
+      low: Number(c.low),
+      close: Number(c.close)
+    };
+  }).filter(c => Number.isFinite(c.t));
+  out.sort((a, b) => a.t - b.t);
+  return out;
+}
+
+function closedOnly(chrono, now = Date.now()) {
+  return chrono.filter(c => c.closeT <= now);
+}
+
+// Newest-first view of the last LOOKBACK candles, which is what analyse() expects.
+function newestFirstWindow(chronoSlice) {
+  return chronoSlice.slice(-LOOKBACK).reverse();
+}
+
+class DataError extends Error {
+  constructor(message, status = 502) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Twelve Data access with cache + pacing (free plan: 8 credits / minute)
+// ---------------------------------------------------------------------------
+const candleCache = new Map();
+function cacheTtl(outputsize) {
+  return outputsize > 200 ? 10 * 60 * 1000 : 60 * 1000;
+}
+
+const MAX_CALLS_PER_MIN = Math.max(1, Number(process.env.TWELVE_DATA_MAX_PER_MIN) || 7);
+const callTimes = [];
+let paceChain = Promise.resolve();
+
+function pace() {
+  const run = paceChain.then(async () => {
+    for (;;) {
+      const now = Date.now();
+      while (callTimes.length && now - callTimes[0] > 60000) callTimes.shift();
+      if (callTimes.length < MAX_CALLS_PER_MIN) {
+        callTimes.push(now);
+        return;
+      }
+      await new Promise(r => setTimeout(r, 60000 - (now - callTimes[0]) + 50));
+    }
+  });
+  paceChain = run.catch(() => {});
+  return run;
+}
+
+async function getCandles(symbol, interval, apiKey, outputsize = LOOKBACK) {
+  const cacheKey = symbol + "|" + interval + "|" + outputsize + "|" +
+    crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+  const cached = candleCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < cacheTtl(outputsize)) return cached.values;
+
+  await pace();
+
   const url = new URL("https://api.twelvedata.com/time_series");
   url.searchParams.set("symbol", symbol);
   url.searchParams.set("interval", interval);
-  url.searchParams.set("outputsize", "100");
+  url.searchParams.set("outputsize", String(outputsize));
+  url.searchParams.set("timezone", "UTC");
   url.searchParams.set("apikey", apiKey);
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  const timeout = setTimeout(() => controller.abort(), 25000);
 
+  let response, text;
   try {
-    const response = await fetch(url, { signal: controller.signal });
-    const data = await response.json();
+    response = await fetch(url, { signal: controller.signal });
+    text = await response.text();
+  } catch (error) {
+    if (error.name === "AbortError") throw new DataError("Twelve Data request timed out", 504);
+    throw new DataError("Could not reach Twelve Data: " + error.message, 502);
+  } finally {
+    clearTimeout(timeout);
+  }
 
-    if (!response.ok || data.status === "error" || !data.values) {
-      throw new Error(data.message || `Data unavailable for ${interval}`);
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = null; }
+
+  if (!response.ok || !data || data.status === "error" || !Array.isArray(data.values)) {
+    const code = data && data.code ? Number(data.code) : response.status;
+    let message = data && data.message
+      ? "Twelve Data: " + data.message
+      : "Twelve Data returned HTTP " + response.status + " for " + symbol + " " + interval;
+    if (code === 401) message = "Twelve Data rejected the API key. Check the key in Settings or the TWELVE_DATA_API_KEY setting on the server.";
+    if (code === 429) message = "Twelve Data API limit reached. Wait a minute and try again.";
+    const status = code === 429 ? 429 : code === 401 ? 401 : 502;
+    throw new DataError(message, status);
+  }
+
+  candleCache.set(cacheKey, { at: Date.now(), values: data.values });
+  if (candleCache.size > 300) {
+    for (const [k, v] of candleCache) {
+      if (Date.now() - v.at >= cacheTtl(Number(k.split("|")[2]))) candleCache.delete(k);
     }
-    return data.values;
+  }
+  return data.values;
+}
+
+function sendError(res, error) {
+  const status = error instanceof DataError ? error.status : 502;
+  res.status(status).json({ error: error.message || "Market data request failed" });
+}
+
+// ---------------------------------------------------------------------------
+// Session filter (UTC)
+// ---------------------------------------------------------------------------
+// Forex week: opens Sunday 22:00 UTC, closes Friday 22:00 UTC (approximate, ignores DST).
+function sessionAt(ms) {
+  const d = new Date(ms);
+  const day = d.getUTCDay();
+  const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const weekend = day === 6 || (day === 5 && mins >= 22 * 60) || (day === 0 && mins < 22 * 60);
+
+  let label;
+  if (mins < 7 * 60) label = "Asian";
+  else if (mins < 12 * 60) label = "London";
+  else if (mins < 16 * 60) label = "London/NY overlap";
+  else if (mins < 21 * 60) label = "New York";
+  else label = "Late NY / low liquidity";
+
+  let blocked = false;
+  let reason = "";
+  if (weekend) {
+    blocked = true;
+    reason = "Weekend: the forex market is closed";
+    label = "Weekend (market closed)";
+  } else if (mins >= 21 * 60 || mins < 60) {
+    blocked = true;
+    reason = "Low-liquidity hours (21:00-01:00 UTC, around the daily rollover)";
+  }
+  return { label, blocked, reason, utc: d.toISOString() };
+}
+
+// ---------------------------------------------------------------------------
+// News filter (Forex Factory weekly calendar, public JSON, no key)
+// ---------------------------------------------------------------------------
+const NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
+let newsCache = { at: 0, events: null, error: null };
+
+async function loadNews() {
+  const now = Date.now();
+  if (newsCache.events && now - newsCache.at < 30 * 60 * 1000) return newsCache;
+  if (newsCache.error && now - newsCache.at < 5 * 60 * 1000) return newsCache;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const r = await fetch(NEWS_URL, { signal: controller.signal, headers: { "User-Agent": "Mozilla/5.0 (stack-scanner)" } });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const arr = await r.json();
+    if (!Array.isArray(arr)) throw new Error("unexpected format");
+    const events = arr
+      .filter(e => String(e.impact).toLowerCase() === "high")
+      .map(e => ({ title: String(e.title || ""), currency: String(e.country || "").toUpperCase(), time: Date.parse(e.date) }))
+      .filter(e => Number.isFinite(e.time));
+    newsCache = { at: now, events, error: null, from: arr.length ? Date.parse(arr[0].date) : null, to: arr.length ? Date.parse(arr[arr.length - 1].date) : null };
+  } catch (error) {
+    newsCache = { at: now, events: null, error: error.message };
+  } finally {
+    clearTimeout(timeout);
+  }
+  return newsCache;
+}
+
+async function newsAt(symbol, ms) {
+  if (!NEWS_FILTER_ENABLED) return { status: "off", blocked: false, note: "News filter turned off on the server" };
+  const news = await loadNews();
+  if (!news.events) {
+    return { status: "unavailable", blocked: false, note: "News feed unavailable (" + news.error + "); news not checked" };
+  }
+  const [base, quote] = symbol.split("/");
+  const win = NEWS_WINDOW_MIN * 60 * 1000;
+  const hit = news.events.find(e => (e.currency === base || e.currency === quote) && Math.abs(e.time - ms) <= win);
+  const inWeek = news.from && news.to ? ms >= news.from - 86400000 && ms <= news.to + 86400000 : true;
+  if (hit) {
+    return {
+      status: "blocked", blocked: true,
+      note: "High-impact news: " + hit.currency + " " + hit.title + " at " + new Date(hit.time).toISOString().slice(0, 16).replace("T", " ") + " UTC"
+    };
+  }
+  if (!inWeek) return { status: "out-of-range", blocked: false, note: "News calendar only covers this week; news not checked" };
+  return { status: "clear", blocked: false, note: "No high-impact news within ±" + NEWS_WINDOW_MIN + " min" };
+}
+
+async function marketFilters(symbol, ms) {
+  const session = sessionAt(ms);
+  const news = await newsAt(symbol, ms);
+  const reasons = [];
+  if (SESSION_FILTER_ENABLED && session.blocked) reasons.push(session.reason);
+  if (news.blocked) reasons.push(news.note);
+  return { session, news, blocked: reasons.length > 0, reasons };
+}
+
+// ---------------------------------------------------------------------------
+// Stops, spread, position size
+// ---------------------------------------------------------------------------
+function defaultSpreadPips(symbol) {
+  const majors = ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "NZD/USD"];
+  if (majors.includes(symbol)) return symbol === "USD/CHF" || symbol === "USD/CAD" || symbol === "NZD/USD" ? 2 : 1;
+  return 3;
+}
+
+function computeStops(signal, entry, atr, symbol) {
+  const pip = pipSize(symbol);
+  let slDist = ATR_SL_MULTIPLIER * atr;
+  // Never let the stop be tighter than 2 pips.
+  slDist = Math.max(slDist, 2 * pip);
+  const tpDist = REWARD_RISK * slDist;
+  const stopLoss = signal === "BUY" ? entry - slDist : entry + slDist;
+  const takeProfit = signal === "BUY" ? entry + tpDist : entry - tpDist;
+  return { slDist, tpDist, stopLoss, takeProfit, slPips: slDist / pip, tpPips: tpDist / pip };
+}
+
+// Approximate USD value of 1 pip for 1 standard lot (100,000 units), USD account.
+async function pipValueUsdPerLot(symbol, price, apiKey) {
+  const [base, quote] = symbol.split("/");
+  const pip = pipSize(symbol);
+  const perLotQuote = pip * 100000; // value of 1 pip in the quote currency
+  let note = "";
+  if (quote === "USD") return { value: perLotQuote, note: "pip value is exact for pairs quoted in USD" };
+  if (base === "USD") return { value: perLotQuote / price, note: "pip value converted at the current " + symbol + " price" };
+
+  // Cross: need quote -> USD.
+  try {
+    if (quote === "JPY" || quote === "CHF" || quote === "CAD") {
+      const c = await getCandles("USD/" + quote, "1h", apiKey, 2);
+      const p = Number(c[0].close);
+      return { value: perLotQuote / p, note: "approximate, converted via USD/" + quote };
+    }
+    const c = await getCandles(quote + "/USD", "1h", apiKey, 2);
+    const p = Number(c[0].close);
+    return { value: perLotQuote * p, note: "approximate, converted via " + quote + "/USD" };
+  } catch {
+    note = "approximate: could not load a USD conversion rate";
+    if (quote === "JPY") return { value: perLotQuote / 150, note: note + " (assumed USD/JPY 150)" };
+    return { value: perLotQuote, note: note + " (treated quote currency as USD)" };
+  }
+}
+
+async function positionSize(symbol, entry, slPips, balance, riskPct, apiKey) {
+  if (!(balance > 0) || !(riskPct > 0) || !(slPips > 0)) return null;
+  const riskAmount = balance * riskPct / 100;
+  const pv = await pipValueUsdPerLot(symbol, entry, apiKey);
+  const rawLots = riskAmount / (slPips * pv.value);
+  const lots = Math.floor(rawLots * 100) / 100;
+  return {
+    balance, riskPct,
+    riskAmount: Math.round(riskAmount * 100) / 100,
+    lots,
+    miniLots: Math.floor(lots * 10 * 10) / 10,
+    microLots: Math.floor(lots * 100),
+    units: Math.floor(lots * 100000),
+    pipValuePerLot: Math.round(pv.value * 100) / 100,
+    tooSmall: lots < 0.01,
+    note: "Approximate, assumes a USD account; " + pv.note + ". Rounded down to 0.01 lot." +
+      (lots < 0.01 ? " Below the usual 0.01 minimum lot: the risk would be higher than " + riskPct + "% at 0.01 lot." : "")
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Live signal computation (shared by the UI and the Telegram scanner)
+// ---------------------------------------------------------------------------
+async function computeSignal(symbol, selected, apiKey, opts = {}) {
+  const balance = Number(opts.balance) || 0;
+  const riskPct = opts.riskPct === undefined || opts.riskPct === "" ? 1 : Number(opts.riskPct);
+
+  const series = {};
+  for (const tf of TIMEFRAMES) {
+    const raw = await getCandles(symbol, tf, apiKey, LOOKBACK);
+    series[tf] = closedOnly(toChronological(raw, tf));
+  }
+
+  const results = [];
+  for (const tf of TIMEFRAMES) {
+    results.push({ timeframe: tf, analysis: analyse(newestFirstWindow(series[tf])) });
+  }
+
+  const selectedResult = results.find(x => x.timeframe === selected);
+  const a = selectedResult.analysis;
+  const rule = combineRule(results.map(r => ({ timeframe: r.timeframe, direction: r.analysis.direction })), selected);
+  const { buys, sells, mixed } = rule;
+
+  const now = Date.now();
+  const filters = await marketFilters(symbol, now);
+  const lastClosed = series[selected].at(-1);
+
+  const forecasts = results.map(item => ({
+    timeframe: item.timeframe,
+    direction: item.analysis.direction,
+    score: item.analysis.score,
+    rsi: item.analysis.rsi
+  }));
+
+  const base = {
+    symbol, timeframe: selected,
+    candleTime: lastClosed ? new Date(lastClosed.t).toISOString() : null,
+    session: filters.session.label,
+    news: filters.news.note,
+    forecasts
+  };
+
+  if (rule.signal === "NO SETUP") {
+    return {
+      ...base, status: 422, body: {
+        ...base,
+        error: "No confirmed setup. The selected timeframe is flat/mixed, RSI is extreme, or fewer than 3 timeframes agree."
+      }
+    };
+  }
+
+  if (filters.blocked) {
+    return {
+      ...base, status: 422, body: {
+        ...base, blocked: true, blockedSignal: rule.signal,
+        error: "Signal " + rule.signal + " blocked: " + filters.reasons.join("; ") + "."
+      }
+    };
+  }
+
+  const signal = rule.signal;
+  const alignedCount = signal === "BUY" ? buys : sells;
+  const confidence = Math.min(95, Math.max(55, Math.round(55 + alignedCount * 4 + Math.abs(a.score) * 3)));
+
+  const entry = a.last;
+  const stops = computeStops(signal, entry, a.atr, symbol);
+  const precision = pricePrecision(entry, symbol);
+  const pip = pipSize(symbol);
+  const sizing = await positionSize(symbol, entry, stops.slPips, balance, riskPct, apiKey);
+
+  const readings = [
+    { name: "Trend", value: a.direction === "MIXED" ? "Mixed" : a.direction },
+    { name: "EMA 20/50", value: a.fast > a.slow ? "Bullish" : "Bearish" },
+    { name: "Momentum", value: a.momentum > 0 ? "Positive" : "Negative" },
+    { name: "RSI", value: a.rsi.toFixed(1) },
+    { name: "Move in selected timeframe", value: ((a.momentum / a.last) * 100).toFixed(3) + "%" },
+    { name: "Level above / below", value: a.recentHigh.toFixed(precision) + " / " + a.recentLow.toFixed(precision) },
+    { name: "Session", value: filters.session.label + " · " + filters.news.note },
+    { name: "Summary", value: buys + " bullish / " + sells + " bearish / " + mixed + " mixed timeframes" }
+  ];
+
+  return {
+    ...base, status: 200, body: {
+      ...base,
+      signal, confidence,
+      entry: entry.toFixed(precision),
+      stopLoss: stops.stopLoss.toFixed(precision),
+      takeProfit: stops.takeProfit.toFixed(precision),
+      stopPips: (stops.slDist / pip).toFixed(1),
+      targetPips: (stops.tpDist / pip).toFixed(1),
+      atr: a.atr.toFixed(precision + 1),
+      stopMethod: "SL = " + ATR_SL_MULTIPLIER + " x ATR(14) of " + selected + ", TP = " + REWARD_RISK + " x SL",
+      positionSize: sizing,
+      signalTime: new Date(now).toISOString(),
+      readings, forecasts
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+app.get("/", (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
+});
+
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "online",
+    ok: true,
+    passwordConfigured: Boolean(APP_PASSWORD),
+    serverApiKeyConfigured: Boolean(SERVER_API_KEY),
+    telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID),
+    scanner: scannerState.enabled ? { enabled: true, intervalMinutes: SCAN_INTERVAL_MINUTES, lastRun: scannerState.lastRun, lastResult: scannerState.lastResult } : { enabled: false }
+  });
+});
+
+app.post("/api/login", (req, res) => {
+  if (!APP_PASSWORD) {
+    return res.status(503).json({ error: "No app password is set on the server. Set APP_PASSWORD in Render and redeploy." });
+  }
+  const ip = req.ip || "unknown";
+  if (loginBlocked(ip)) {
+    return res.status(429).json({ error: "Too many wrong passwords. Try again in 15 minutes." });
+  }
+  const pass = String((req.body && req.body.password) || "");
+  if (safeEqual(pass, APP_PASSWORD)) {
+    loginFails.delete(ip);
+    res.json({ ok: true, token: newSession() });
+  } else {
+    recordLoginFail(ip);
+    res.status(401).json({ error: "Wrong password" });
+  }
+});
+
+app.get("/api/session", (req, res) => {
+  res.json({ ok: validSession(bearer(req)) });
+});
+
+app.post("/api/logout", (req, res) => {
+  sessions.delete(bearer(req));
+  res.json({ ok: true });
+});
+
+app.post("/api/signal", requireAuth, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const symbol = normaliseSymbol(body.symbol);
+    const selected = body.timeframe || body.interval || "1h";
+    const apiKey = String(body.apiKey || body.apikey || SERVER_API_KEY).trim();
+
+    if (!symbol) return res.status(400).json({ error: "A symbol like EUR/USD is required" });
+    if (!apiKey) {
+      return res.status(400).json({ error: "Twelve Data API key is required. Add it in Settings, or set TWELVE_DATA_API_KEY on the server." });
+    }
+    if (!TIMEFRAMES.includes(selected)) return res.status(400).json({ error: "Unsupported timeframe" });
+
+    const out = await computeSignal(symbol, selected, apiKey, { balance: body.balance, riskPct: body.riskPct });
+    res.status(out.status).json(out.body);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Honest backtest: same rule as live, all 7 TFs aligned by time, no lookahead
+// ---------------------------------------------------------------------------
+const BACKTEST_SIZE = 5000;
+const MAX_HOLD_MINUTES = { "1min": 30, "5min": 200, "15min": 600, "30min": 1200, "1h": 3600, "4h": 14400, "1day": 72000 };
+
+async function runBacktest(req, res) {
+  try {
+    const params = (req.method === "GET" ? req.query : req.body) || {};
+    const symbol = normaliseSymbol(params.symbol || "EUR/USD");
+    const selected = params.timeframe || "1h";
+    const apiKey = String(params.apiKey || params.apikey || SERVER_API_KEY).trim();
+    const spreadPips = params.spread === undefined || params.spread === "" ? defaultSpreadPips(symbol || "") : Number(params.spread);
+    const useFilters = String(params.filters ?? "1") !== "0";
+
+    if (!symbol) return res.status(400).json({ error: "A symbol like EUR/USD is required" });
+    if (!TIMEFRAMES.includes(selected)) return res.status(400).json({ error: "Unsupported timeframe" });
+    if (!apiKey) return res.status(400).json({ error: "API key required" });
+    if (!Number.isFinite(spreadPips) || spreadPips < 0 || spreadPips > 100) return res.status(400).json({ error: "Spread must be between 0 and 100 pips" });
+
+    const series = {};
+    for (const tf of TIMEFRAMES) {
+      const raw = await getCandles(symbol, tf, apiKey, BACKTEST_SIZE);
+      series[tf] = closedOnly(toChronological(raw, tf));
+    }
+
+    const news = useFilters ? await loadNews() : { events: null };
+    const pip = pipSize(symbol);
+    const spread = spreadPips * pip;
+    const sel = series[selected];
+    const maxHold = Math.max(1, Math.round(MAX_HOLD_MINUTES[selected] / TF_MINUTES[selected]));
+
+    // Pointer per timeframe: number of candles closed by the decision time.
+    const ptr = {};
+    TIMEFRAMES.forEach(tf => { ptr[tf] = 0; });
+
+    const trades = [];
+    let skippedFilters = 0;
+    let busyUntil = -1;
+    let firstDecision = null, lastDecision = null;
+    let evaluated = 0;
+
+    for (let i = 0; i < sel.length; i++) {
+      const decisionT = sel[i].closeT;
+      const windows = {};
+      let ready = true;
+      for (const tf of TIMEFRAMES) {
+        const arr = series[tf];
+        while (ptr[tf] < arr.length && arr[ptr[tf]].closeT <= decisionT) ptr[tf]++;
+        if (ptr[tf] < 55) { ready = false; }
+        windows[tf] = arr.slice(Math.max(0, ptr[tf] - LOOKBACK), ptr[tf]);
+      }
+      if (!ready) continue;
+      if (i <= busyUntil) continue;
+      if (i >= sel.length - 1) break; // need at least one later candle to trade into
+
+      evaluated++;
+      if (firstDecision === null) firstDecision = decisionT;
+      lastDecision = decisionT;
+
+      const dirs = TIMEFRAMES.map(tf => ({ timeframe: tf, direction: analyse(newestFirstWindow(windows[tf])).direction }));
+      const rule = combineRule(dirs, selected);
+      if (rule.signal === "NO SETUP") continue;
+
+      if (useFilters) {
+        const s = sessionAt(decisionT);
+        // Daily candles close at 00:00 UTC, which is always inside the low-liquidity window,
+        // so for 1day only the weekend check applies.
+        const sessionBlocked = selected === "1day" ? s.label.startsWith("Weekend") : s.blocked;
+        if (SESSION_FILTER_ENABLED && sessionBlocked) { skippedFilters++; continue; }
+        if (news.events) {
+          const [b, q] = symbol.split("/");
+          const win = NEWS_WINDOW_MIN * 60000;
+          if (news.events.some(e => (e.currency === b || e.currency === q) && Math.abs(e.time - decisionT) <= win)) { skippedFilters++; continue; }
+        }
+      }
+
+      const a = analyse(newestFirstWindow(windows[selected]));
+      const direction = rule.signal;
+      const entry = a.last;
+      const stops = computeStops(direction, entry, a.atr, symbol);
+
+      let outcome = "TIMEOUT";
+      let exitPrice = null;
+      let exitIndex = Math.min(i + maxHold, sel.length - 1);
+      for (let k = i + 1; k <= i + maxHold && k < sel.length; k++) {
+        const h = sel[k].high;
+        const l = sel[k].low;
+        if (direction === "BUY") {
+          if (l <= stops.stopLoss) { outcome = "LOSS"; exitPrice = stops.stopLoss; exitIndex = k; break; }
+          if (h >= stops.takeProfit) { outcome = "WIN"; exitPrice = stops.takeProfit; exitIndex = k; break; }
+        } else {
+          if (h >= stops.stopLoss) { outcome = "LOSS"; exitPrice = stops.stopLoss; exitIndex = k; break; }
+          if (l <= stops.takeProfit) { outcome = "WIN"; exitPrice = stops.takeProfit; exitIndex = k; break; }
+        }
+      }
+      const ranOut = outcome === "TIMEOUT" && i + maxHold >= sel.length;
+      if (ranOut) { outcome = "OPEN"; }
+      if (outcome === "TIMEOUT" || outcome === "OPEN") exitPrice = sel[exitIndex].close;
+      busyUntil = exitIndex;
+
+      const gross = direction === "BUY" ? exitPrice - entry : entry - exitPrice;
+      const net = gross - spread;
+      const r = net / stops.slDist;
+      trades.push({
+        time: new Date(decisionT).toISOString(),
+        direction,
+        entry: Number(entry.toFixed(pricePrecision(entry, symbol))),
+        sl: Number(stops.stopLoss.toFixed(pricePrecision(entry, symbol))),
+        tp: Number(stops.takeProfit.toFixed(pricePrecision(entry, symbol))),
+        outcome: outcome === "TIMEOUT" ? (net > 0 ? "TIMEOUT+" : "TIMEOUT-") : outcome,
+        netPips: Number((net / pip).toFixed(1)),
+        r: Number(r.toFixed(3))
+      });
+    }
+
+    const closed = trades.filter(t => t.outcome !== "OPEN");
+    const wins = closed.filter(t => t.netPips > 0).length;
+    const losses = closed.filter(t => t.netPips <= 0).length;
+    const tpHits = closed.filter(t => t.outcome === "WIN").length;
+    const slHits = closed.filter(t => t.outcome === "LOSS").length;
+    const timeouts = closed.filter(t => t.outcome.startsWith("TIMEOUT")).length;
+    const open = trades.length - closed.length;
+    const netPips = closed.reduce((s, t) => s + t.netPips, 0);
+    const totalR = closed.reduce((s, t) => s + t.r, 0);
+
+    res.json({
+      symbol,
+      timeframe: selected,
+      rule: "Selected timeframe points BUY/SELL and at least 3 of 7 timeframes agree; same RSI (25/75) and flat-market filters as live.",
+      spreadPips,
+      filtersApplied: useFilters,
+      periodFrom: firstDecision ? new Date(firstDecision).toISOString() : null,
+      periodTo: lastDecision ? new Date(lastDecision).toISOString() : null,
+      decisionPoints: evaluated,
+      skippedByFilters: skippedFilters,
+      totalTrades: closed.length,
+      wins, losses, tpHits, slHits, timeouts, open,
+      winRate: (closed.length ? (wins / closed.length) * 100 : 0).toFixed(1) + "%",
+      expectancyR: closed.length ? (totalR / closed.length).toFixed(3) : "0.000",
+      totalR: totalR.toFixed(2),
+      netPips: netPips.toFixed(1),
+      trades: trades.slice(-50),
+      note: "Wins = closed trades with net pips > 0 after spread. Timeouts exit at the close of the last allowed candle. " +
+        "If SL and TP are both touched in one candle, SL is assumed first. Entry at the close of the signal candle. " +
+        "Higher-timeframe candles are used only after they closed. Only closed candles are used. " +
+        "News filter only covers events in this week's calendar. Small samples are not reliable. Past results do not predict future results."
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+}
+
+app.post("/api/backtest", requireAuth, runBacktest);
+app.get("/api/backtest", requireAuth, runBacktest);
+
+// ---------------------------------------------------------------------------
+// Signal history outcomes
+// ---------------------------------------------------------------------------
+async function checkHistory(req, res) {
+  try {
+    const body = req.body || {};
+    const apiKey = String(body.apiKey || body.apikey || SERVER_API_KEY).trim();
+    const list = Array.isArray(body.signals) ? body.signals.slice(0, 100) : [];
+    if (!apiKey) return res.status(400).json({ error: "API key required" });
+
+    const groups = new Map();
+    const results = list.map((s, idx) => {
+      const symbol = normaliseSymbol(s.symbol);
+      const tf = TIMEFRAMES.includes(s.timeframe) ? s.timeframe : null;
+      const time = Date.parse(s.time);
+      const entry = Number(s.entry), sl = Number(s.stopLoss), tp = Number(s.takeProfit);
+      const direction = s.signal === "SELL" ? "SELL" : "BUY";
+      const ok = symbol && tf && Number.isFinite(time) && [entry, sl, tp].every(Number.isFinite);
+      const item = { id: s.id ?? idx, symbol, timeframe: tf, time, entry, sl, tp, direction, ok };
+      if (ok) {
+        const key = symbol + "|" + tf;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(item);
+      }
+      return item;
+    });
+
+    const errors = {};
+    for (const [key, items] of groups) {
+      const [symbol, tf] = key.split("|");
+      let chrono;
+      try {
+        chrono = closedOnly(toChronological(await getCandles(symbol, tf, apiKey, BACKTEST_SIZE), tf));
+      } catch (e) {
+        errors[key] = e.message;
+        continue;
+      }
+      const earliest = chrono.length ? chrono[0].t : Infinity;
+      for (const it of items) {
+        if (it.time < earliest) { it.outcome = "UNKNOWN"; it.detail = "Signal is older than the available candle history"; continue; }
+        // Candles that opened at or after the signal time.
+        const after = chrono.filter(c => c.t >= it.time);
+        let outcome = "OPEN";
+        let hitTime = null;
+        for (const c of after) {
+          if (it.direction === "BUY") {
+            if (c.low <= it.sl) { outcome = "LOSS"; hitTime = c.t; break; }
+            if (c.high >= it.tp) { outcome = "WIN"; hitTime = c.t; break; }
+          } else {
+            if (c.high >= it.sl) { outcome = "LOSS"; hitTime = c.t; break; }
+            if (c.low <= it.tp) { outcome = "WIN"; hitTime = c.t; break; }
+          }
+        }
+        it.outcome = outcome;
+        it.hitTime = hitTime ? new Date(hitTime).toISOString() : null;
+        const lastC = chrono.at(-1);
+        it.lastPrice = lastC ? lastC.close : null;
+        const pip = pipSize(symbol);
+        if (lastC) {
+          const move = it.direction === "BUY" ? lastC.close - it.entry : it.entry - lastC.close;
+          it.openPips = Number((move / pip).toFixed(1));
+        }
+      }
+    }
+
+    res.json({
+      results: results.map(it => ({
+        id: it.id,
+        outcome: !it.ok ? "INVALID" : it.outcome || "UNKNOWN",
+        detail: it.detail || (it.symbol && it.timeframe ? errors[it.symbol + "|" + it.timeframe] : "Invalid signal record") || null,
+        hitTime: it.hitTime || null,
+        lastPrice: it.lastPrice ?? null,
+        openPips: it.openPips ?? null
+      }))
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+}
+app.post("/api/history/check", requireAuth, checkHistory);
+
+// ---------------------------------------------------------------------------
+// Telegram alerts + server-side scanner
+// ---------------------------------------------------------------------------
+const scannerState = { enabled: false, lastRun: null, lastResult: null, running: false };
+const sentAlerts = new Map(); // key -> time
+
+async function sendTelegram(text) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text }),
+      signal: controller.signal
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) throw new Error("Telegram error: " + (j.description || r.status));
+    return true;
   } finally {
     clearTimeout(timeout);
   }
 }
 
-app.get("/", (req, res) => {
-  res.sendFile(path.join(__dirname, "index.html"));
-});
-
-app.get("/api/health", (req, res) => {
-  res.json({ status: "online" });
-});
-
-// Password login check
-app.post("/api/login", (req, res) => {
-  const pass = String(req.body.password || "");
-  if (pass === APP_PASSWORD) {
-    res.json({ ok: true });
-  } else {
-    res.status(401).json({ error: "Wrong password" });
-  }
-});
-
-app.post("/api/signal", async (req, res) => {
+async function scannerRun() {
+  if (scannerState.running) return;
+  scannerState.running = true;
+  const started = Date.now();
+  let found = 0, sent = 0, errors = 0;
   try {
-    const symbol = req.body.symbol;
-    const selected = req.body.timeframe || req.body.interval || "1h";
-    const style = req.body.style || "swing";
-    const apiKey = req.body.apiKey || req.body.apikey ||
-                   process.env.TWELVE_DATA_API_KEY;
-
-    if (!symbol || !apiKey) {
-      return res.status(400).json({ error: "Symbol and Twelve Data API key are required" });
-    }
-    if (!TIMEFRAMES.includes(selected)) {
-      return res.status(400).json({ error: "Unsupported timeframe" });
-    }
-
-    const results = await Promise.all(
-      TIMEFRAMES.map(async timeframe => {
-        const candles = await getCandles(symbol, timeframe, apiKey);
-        return { timeframe, analysis: analyse(candles, symbol) };
-      })
-    );
-
-    const selectedResult = results.find(x => x.timeframe === selected);
-    const a = selectedResult.analysis;
-
-    const buys = results.filter(x => x.analysis.direction === "BUY").length;
-    const sells = results.filter(x => x.analysis.direction === "SELL").length;
-    const mixed = results.filter(x => x.analysis.direction === "MIXED").length;
-
-    let signal = "NO SETUP";
-    if (a.direction === "BUY" && buys >= 3) signal = "BUY";
-    else if (a.direction === "SELL" && sells >= 3) signal = "SELL";
-    else if (a.direction === "MIXED") {
-      if (buys > sells) signal = "BUY";
-      else if (sells > buys) signal = "SELL";
-    } else {
-      if (!a.deadFlat) signal = a.direction;
-    }
-
-    if (signal === "NO SETUP") {
-      return res.status(422).json({
-        error: "No confirmed setup. Market is flat or extreme RSI."
-      });
-    }
-
-    const alignedCount = signal === "BUY" ? buys : sells;
-    const confidence = Math.min(
-      95,
-      Math.max(55, Math.round(55 + alignedCount * 4 + Math.abs(a.score) * 3))
-    );
-
-    const entry = a.last;
-    const pip = getPipValue(symbol);
-    const target = getTargetPips(selected);
-
-    let stopDistance, rewardDistance;
-    if (pip > 0) {
-      stopDistance = target.sl * pip;
-      rewardDistance = target.tp * pip;
-    } else {
-      stopDistance = Math.max(a.atr * 1.8, entry * 0.001);
-      rewardDistance = stopDistance * 2;
-    }
-
-    const stopLoss = signal === "BUY" ? entry - stopDistance : entry + stopDistance;
-    const takeProfit = signal === "BUY" ? entry + rewardDistance : entry - rewardDistance;
-
-    const precision = entry > 500 ? 2 : entry > 50 ? 3 : entry > 5 ? 4 : 5;
-
-    const readings = [
-      { name: "Trend", value: a.direction === "MIXED" ? "Mixed" : a.direction },
-      { name: "EMA 20/50", value: a.fast > a.slow ? "Bullish" : "Bearish" },
-      { name: "Momentum", value: a.momentum > 0 ? "Positive" : "Negative" },
-      { name: "RSI", value: a.rsi.toFixed(1) },
-      { name: "Move in selected timeframe", value: ((a.momentum / a.last) * 100).toFixed(3) + "%" },
-      { name: "Level above / below", value: a.recentHigh.toFixed(precision) + " / " + a.recentLow.toFixed(precision) },
-      { name: "Session", value: "Session information not supplied by feed" },
-      { name: "Summary", value: `${buys} bullish / ${sells} bearish / ${mixed} mixed timeframes` }
-    ];
-
-    const forecasts = results.map(item => {
-      const x = item.analysis;
-      return {
-        timeframe: item.timeframe,
-        direction: x.direction,
-        score: x.score,
-        rsi: x.rsi
-      };
-    });
-
-    res.json({
-      symbol, signal, confidence,
-      entry: entry.toFixed(precision),
-      stopLoss: stopLoss.toFixed(precision),
-      takeProfit: takeProfit.toFixed(precision),
-      readings, forecasts
-    });
-
-  } catch (error) {
-    res.status(502).json({ error: error.message || "Market data request failed" });
-  }
-});
-
-async function runBacktest(req, res) {
-  try {
-    const params = req.method === "GET" ? req.query : req.body;
-    const symbol = params.symbol || "EUR/USD";
-    const interval = params.timeframe || "1h";
-    const style = params.style || "swing";
-    const apiKey = params.apiKey || params.apikey || process.env.TWELVE_DATA_API_KEY;
-
-    if (!apiKey) {
-      return res.status(400).json({ error: "API key required" });
-    }
-
-    const url = new URL("https://api.twelvedata.com/time_series");
-    url.searchParams.set("symbol", symbol);
-    url.searchParams.set("interval", interval);
-    url.searchParams.set("outputsize", "500");
-    url.searchParams.set("apikey", apiKey);
-
-    const response = await fetch(url);
-    const data = await response.json();
-
-    if (!response.ok || data.status === "error" || !data.values) {
-      return res.status(502).json({ error: data.message || "Data unavailable" });
-    }
-
-    const candles = [...data.values].reverse();
-    const pip = getPipValue(symbol);
-    const target = getTargetPips(interval);
-
-    let trades = [];
-    let wins = 0, losses = 0, timeouts = 0;
-
-    const maxHoldCandles =
-      interval === "1min" ? 30 :
-      interval === "5min" ? 40 :
-      interval === "15min" ? 40 :
-      interval === "30min" ? 40 :
-      interval === "1h" ? 60 :
-      interval === "4h" ? 60 : 50;
-
-    for (let i = 55; i < candles.length - maxHoldCandles; i++) {
-      const window = candles.slice(0, i + 1);
-      const closes = window.map(c => Number(c.close));
-      const highs = window.map(c => Number(c.high));
-      const lows = window.map(c => Number(c.low));
-
-      const fast = ema(closes, 20);
-      const slow = ema(closes, 50);
-      const momentum = closes.at(-1) - closes.at(-6);
-      const rsiVal = wilderRsi(closes, 14);
-      const last = closes.at(-1);
-
-      let atr = 0;
-      for (let j = Math.max(1, window.length - 14); j < window.length; j++) {
-        atr += Math.max(
-          highs[j] - lows[j],
-          Math.abs(highs[j] - closes[j - 1]),
-          Math.abs(lows[j] - closes[j - 1])
-        );
-      }
-      atr /= 14;
-
-      const emaGap = Math.abs(fast - slow);
-      const deadFlat = emaGap < atr * 0.05;
-      const rsiBlocksBuy = rsiVal > 75;
-      const rsiBlocksSell = rsiVal < 25;
-
-      let score = 0;
-      if (fast > slow) score += 2;
-      if (fast < slow) score -= 2;
-      if (last > fast) score++;
-      if (last < fast) score--;
-      if (momentum > 0) score += 2;
-      if (momentum < 0) score -= 2;
-      if (rsiVal > 52 && rsiVal < 70) score++;
-      if (rsiVal < 48 && rsiVal > 30) score--;
-
-      let direction = "MIXED";
-      if (score > 0 && !rsiBlocksBuy) direction = "BUY";
-      if (score < 0 && !rsiBlocksSell) direction = "SELL";
-      if (deadFlat) direction = "MIXED";
-
-      if (direction === "MIXED") continue;
-
-      const entry = last;
-      let stopDistance, rewardDistance;
-      if (pip > 0) {
-        stopDistance = target.sl * pip;
-        rewardDistance = target.tp * pip;
-      } else {
-        stopDistance = Math.max(atr * 1.8, entry * 0.001);
-        rewardDistance = stopDistance * 2;
-      }
-
-      const sl = direction === "BUY" ? entry - stopDistance : entry + stopDistance;
-      const tp = direction === "BUY" ? entry + rewardDistance : entry - rewardDistance;
-
-      let outcome = "TIMEOUT";
-      for (let k = i + 1; k <= i + maxHoldCandles && k < candles.length; k++) {
-        const h = Number(candles[k].high);
-        const l = Number(candles[k].low);
-
-        if (direction === "BUY") {
-          if (l <= sl) { outcome = "LOSS"; break; }
-          if (h >= tp) { outcome = "WIN"; break; }
-        } else {
-          if (h >= sl) { outcome = "LOSS"; break; }
-          if (l <= tp) { outcome = "WIN"; break; }
+    for (const pairRaw of SCAN_PAIRS) {
+      const symbol = normaliseSymbol(pairRaw);
+      if (!symbol) continue;
+      for (const tf of SCAN_TIMEFRAMES) {
+        if (!TIMEFRAMES.includes(tf)) continue;
+        try {
+          const out = await computeSignal(symbol, tf, SERVER_API_KEY, { balance: 0 });
+          if (out.status !== 200) continue;
+          found++;
+          const b = out.body;
+          // One alert per pair + timeframe + direction + candle.
+          const key = symbol + "|" + tf + "|" + b.signal + "|" + b.candleTime;
+          if (sentAlerts.has(key)) continue;
+          const text = [
+            b.signal + " " + symbol + " (" + tf + ")",
+            "Confidence: " + b.confidence + "%",
+            "Entry: " + b.entry,
+            "SL: " + b.stopLoss + " (" + b.stopPips + " pips)",
+            "TP: " + b.takeProfit + " (" + b.targetPips + " pips)",
+            "Session: " + b.session,
+            "Signal only, not financial advice."
+          ].join("\n");
+          await sendTelegram(text);
+          sentAlerts.set(key, Date.now());
+          sent++;
+        } catch (e) {
+          errors++;
+          console.error("Scanner error for " + symbol + " " + tf + ": " + e.message);
         }
       }
-
-      if (outcome === "WIN") wins++;
-      else if (outcome === "LOSS") losses++;
-      else timeouts++;
-
-      trades.push({ direction, entry, sl, tp, outcome });
     }
-
-    const total = trades.length;
-    const winRate = total > 0 ? ((wins / total) * 100).toFixed(1) : "0.0";
-
-    res.json({
-      symbol,
-      timeframe: interval,
-      style,
-      totalTrades: total,
-      wins,
-      losses,
-      timeouts,
-      winRate: winRate + "%"
-    });
-
-  } catch (error) {
-    res.status(502).json({ error: error.message || "Backtest failed" });
+    for (const [k, t] of sentAlerts) if (Date.now() - t > 3 * 86400000) sentAlerts.delete(k);
+    scannerState.lastResult = "signals " + found + ", alerts sent " + sent + ", errors " + errors + ", took " + Math.round((Date.now() - started) / 1000) + "s";
+  } finally {
+    scannerState.lastRun = new Date().toISOString();
+    scannerState.running = false;
+    console.log("Scanner run: " + scannerState.lastResult);
   }
 }
 
-app.post("/api/backtest", runBacktest);
-app.get("/api/backtest", runBacktest);
+if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID && SERVER_API_KEY) {
+  scannerState.enabled = true;
+  setTimeout(scannerRun, 15000);
+  setInterval(scannerRun, SCAN_INTERVAL_MINUTES * 60000);
+  console.log("Telegram scanner enabled, every " + SCAN_INTERVAL_MINUTES + " min.");
+} else if (TELEGRAM_BOT_TOKEN || TELEGRAM_CHAT_ID) {
+  console.warn("Telegram scanner not started: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and TWELVE_DATA_API_KEY must all be set.");
+}
+
+app.use("/api", (req, res) => {
+  res.status(404).json({ error: "Unknown API route" });
+});
+
+app.use((err, req, res, next) => {
+  if (err && err.type === "entity.parse.failed") {
+    return res.status(400).json({ error: "Invalid JSON body" });
+  }
+  console.error(err);
+  res.status(500).json({ error: "Server error" });
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`GPT Trade Pro running on port ${PORT}`);
+  console.log("GPT Trade Pro running on port " + PORT);
 });
