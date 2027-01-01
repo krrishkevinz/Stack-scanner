@@ -406,8 +406,10 @@ let newsCache = { at: 0, events: null, error: null };
 
 async function loadNews() {
   const now = Date.now();
-  if (newsCache.events && now - newsCache.at < 30 * 60 * 1000) return newsCache;
-  if (newsCache.error && now - newsCache.at < 5 * 60 * 1000) return newsCache;
+  // The weekly calendar rarely changes: refresh every 2 hours. After an error (often HTTP 429,
+  // the feed's rate limit on shared hosting IPs) wait 30 minutes before trying again.
+  if (newsCache.errorAt && now - newsCache.errorAt < 30 * 60 * 1000) return newsCache;
+  if (newsCache.events && now - newsCache.at < 2 * 60 * 60 * 1000) return newsCache;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
@@ -422,7 +424,12 @@ async function loadNews() {
       .filter(e => Number.isFinite(e.time));
     newsCache = { at: now, events, error: null, from: arr.length ? Date.parse(arr[0].date) : null, to: arr.length ? Date.parse(arr[arr.length - 1].date) : null };
   } catch (error) {
-    newsCache = { at: now, events: null, error: error.message };
+    // Keep the last good calendar (if any) so a rate limit doesn't switch the news filter off.
+    if (newsCache.events && now - newsCache.at < 7 * 24 * 60 * 60 * 1000) {
+      newsCache = { ...newsCache, error: null, errorAt: now, stale: true };
+    } else {
+      newsCache = { at: now, events: null, error: error.message, errorAt: now };
+    }
   } finally {
     clearTimeout(timeout);
   }
