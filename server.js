@@ -37,6 +37,29 @@ const NEWS_FILTER_ENABLED = String(process.env.NEWS_FILTER || "on").toLowerCase(
 const SESSION_FILTER_ENABLED = String(process.env.SESSION_FILTER || "on").toLowerCase() !== "off";
 const NEWS_WINDOW_MIN = 30;
 
+// Optional stricter signal rules (research defaults: all off / 3, see README).
+function envNum(name, def) {
+  const v = process.env[name];
+  if (v === undefined || String(v).trim() === "") return def;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : def;
+}
+function envOn(name, def = false) {
+  const v = process.env[name];
+  if (v === undefined || String(v).trim() === "") return def;
+  return ["1", "true", "on", "yes"].includes(String(v).trim().toLowerCase());
+}
+const RULES = {
+  minAgree: Math.min(7, Math.max(1, Math.round(envNum("SIGNAL_MIN_AGREE", 3)))),
+  minScore: Math.max(0, envNum("SIGNAL_MIN_SCORE", 0)),
+  rsiSellMin: envNum("SIGNAL_RSI_SELL_MIN", 0),   // no SELL if selected-TF RSI is below this (0 = off)
+  rsiBuyMax: envNum("SIGNAL_RSI_BUY_MAX", 100),    // no BUY if selected-TF RSI is above this (100 = off)
+  requireHtf: envOn("SIGNAL_REQUIRE_HTF_AGREE", false),
+  skipAsian: envOn("SIGNAL_SKIP_ASIAN", false)
+};
+const NEXT_TF = { "1min": "5min", "5min": "15min", "15min": "30min", "30min": "1h", "1h": "4h", "4h": "1day", "1day": null };
+const TF_LABEL = { "1min": "1m", "5min": "5m", "15min": "15m", "30min": "30m", "1h": "1h", "4h": "4h", "1day": "1D" };
+
 // ---------------------------------------------------------------------------
 // Login / sessions
 // ---------------------------------------------------------------------------
@@ -234,6 +257,48 @@ function combineRule(directions, selected) {
   if (sel && sel.direction === "BUY" && buys >= 3) signal = "BUY";
   else if (sel && sel.direction === "SELL" && sells >= 3) signal = "SELL";
   return { signal, buys, sells, mixed, selectedDirection: sel ? sel.direction : "MIXED" };
+}
+
+// Applies the base rule plus the optional stricter rules. analyses: [{timeframe, direction, score, rsi}].
+// sessionLabel: session at the decision time. Returns {signal, reason, buys, sells, mixed}.
+function evaluateSetup(analyses, selected, sessionLabel) {
+  const base = combineRule(analyses, selected);
+  const { buys, sells } = base;
+  const sel = analyses.find(d => d.timeframe === selected);
+  let signal = "NO SETUP";
+  if (sel && sel.direction === "BUY" && buys >= RULES.minAgree) signal = "BUY";
+  else if (sel && sel.direction === "SELL" && sells >= RULES.minAgree) signal = "SELL";
+
+  if (signal === "NO SETUP") {
+    let reason;
+    if (base.signal !== "NO SETUP" && RULES.minAgree > 3) {
+      const n = base.signal === "BUY" ? buys : sells;
+      reason = "No setup: only " + n + " of 7 timeframes agree (" + RULES.minAgree + " required)";
+    } else {
+      reason = "No confirmed setup. The selected timeframe is flat/mixed, RSI is extreme, or fewer than " + RULES.minAgree + " timeframes agree.";
+    }
+    return { ...base, signal, reason };
+  }
+
+  if (RULES.minScore > 0 && Math.abs(sel.score) < RULES.minScore) {
+    return { ...base, signal: "NO SETUP", candidate: signal, reason: "No setup: score too weak (" + sel.score + ", needs at least " + RULES.minScore + ")" };
+  }
+  if (signal === "SELL" && RULES.rsiSellMin > 0 && sel.rsi < RULES.rsiSellMin) {
+    return { ...base, signal: "NO SETUP", candidate: signal, reason: "No setup: RSI near oversold (" + sel.rsi.toFixed(1) + ")" };
+  }
+  if (signal === "BUY" && RULES.rsiBuyMax < 100 && sel.rsi > RULES.rsiBuyMax) {
+    return { ...base, signal: "NO SETUP", candidate: signal, reason: "No setup: RSI near overbought (" + sel.rsi.toFixed(1) + ")" };
+  }
+  if (RULES.requireHtf && NEXT_TF[selected]) {
+    const higher = analyses.find(d => d.timeframe === NEXT_TF[selected]);
+    if (!higher || higher.direction !== signal) {
+      return { ...base, signal: "NO SETUP", candidate: signal, reason: "No setup: " + TF_LABEL[NEXT_TF[selected]] + " disagrees" };
+    }
+  }
+  if (RULES.skipAsian && sessionLabel === "Asian") {
+    return { ...base, signal: "NO SETUP", candidate: signal, reason: "No setup: Asian session" };
+  }
+  return { ...base, signal, reason: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -551,11 +616,11 @@ async function computeSignal(symbol, selected, apiKey, opts = {}) {
 
   const selectedResult = results.find(x => x.timeframe === selected);
   const a = selectedResult.analysis;
-  const rule = combineRule(results.map(r => ({ timeframe: r.timeframe, direction: r.analysis.direction })), selected);
-  const { buys, sells, mixed } = rule;
-
   const now = Date.now();
   const filters = await marketFilters(symbol, now);
+  const rule = evaluateSetup(results.map(r => ({ timeframe: r.timeframe, direction: r.analysis.direction, score: r.analysis.score, rsi: r.analysis.rsi })), selected, filters.session.label);
+  const { buys, sells, mixed } = rule;
+
   const lastClosed = series[selected].at(-1);
 
   const forecasts = results.map(item => ({
@@ -577,7 +642,10 @@ async function computeSignal(symbol, selected, apiKey, opts = {}) {
     return {
       ...base, status: 422, body: {
         ...base,
-        error: "No confirmed setup. The selected timeframe is flat/mixed, RSI is extreme, or fewer than 3 timeframes agree."
+        blocked: Boolean(rule.candidate),
+        blockedSignal: rule.candidate,
+        reason: rule.reason,
+        error: rule.reason
       }
     };
   }
@@ -733,6 +801,7 @@ async function runBacktest(req, res) {
 
     const trades = [];
     let skippedFilters = 0;
+    let blockedByRules = 0;
     let busyUntil = -1;
     let firstDecision = null, lastDecision = null;
     let evaluated = 0;
@@ -755,9 +824,15 @@ async function runBacktest(req, res) {
       if (firstDecision === null) firstDecision = decisionT;
       lastDecision = decisionT;
 
-      const dirs = TIMEFRAMES.map(tf => ({ timeframe: tf, direction: analyse(newestFirstWindow(windows[tf])).direction }));
-      const rule = combineRule(dirs, selected);
-      if (rule.signal === "NO SETUP") continue;
+      const dirs = TIMEFRAMES.map(tf => {
+        const x = analyse(newestFirstWindow(windows[tf]));
+        return { timeframe: tf, direction: x.direction, score: x.score, rsi: x.rsi };
+      });
+      const rule = evaluateSetup(dirs, selected, sessionAt(decisionT).label);
+      if (rule.signal === "NO SETUP") {
+        if (rule.candidate) blockedByRules++;
+        continue;
+      }
 
       if (useFilters) {
         const s = sessionAt(decisionT);
@@ -824,13 +899,15 @@ async function runBacktest(req, res) {
     res.json({
       symbol,
       timeframe: selected,
-      rule: "Selected timeframe points BUY/SELL and at least 3 of 7 timeframes agree; same RSI (25/75) and flat-market filters as live.",
+      rule: "Selected timeframe points BUY/SELL and at least " + RULES.minAgree + " of 7 timeframes agree; same RSI (25/75) and flat-market filters as live, plus the configured stricter rules.",
       spreadPips,
       filtersApplied: useFilters,
       periodFrom: firstDecision ? new Date(firstDecision).toISOString() : null,
       periodTo: lastDecision ? new Date(lastDecision).toISOString() : null,
       decisionPoints: evaluated,
       skippedByFilters: skippedFilters,
+      blockedByStricterRules: blockedByRules,
+      rules: { ...RULES },
       totalTrades: closed.length,
       wins, losses, tpHits, slHits, timeouts, open,
       winRate: (closed.length ? (wins / closed.length) * 100 : 0).toFixed(1) + "%",
