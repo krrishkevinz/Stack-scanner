@@ -188,7 +188,7 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 
 <div class="panel" id="backtestPanel">
 <b>Backtest · same rule as live signals</b>
-<div class="note" style="margin:5px 0 9px">Replays the live rule (chosen timeframe agrees and at least 3 of 7 timeframes agree) on past candles for the chosen pair and timeframe. Higher timeframes only use candles that had already closed.</div>
+<div class="note" id="backtestNote" style="margin:5px 0 9px">Replays the live rule (chosen timeframe agrees and at least 3 of 7 timeframes agree) on past candles for the chosen pair and timeframe. Higher timeframes only use candles that had already closed.</div>
 <div class="btrow"><label for="btSpread">Spread (pips)</label><input id="btSpread" type="number" min="0" max="100" step="0.1" placeholder="default"></div>
 <button class="refresh" id="runBacktest">Run backtest</button>
 <div class="status" id="backtestStatus">Not run yet.</div>
@@ -216,6 +216,8 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 
 <div class="panel">
 <h3>Signal options</h3>
+<label for="strategy">Strategy</label>
+<select id="strategy"><option value="scanner">Current scanner (7 timeframes)</option><option value="london">London open breakout</option></select>
 <label>Trading style</label>
 <select id="style"><option value="scalping">Scalping</option><option value="swing">Swing trading</option></select>
 <label>Analysis timeframe</label>
@@ -535,6 +537,7 @@ body:JSON.stringify({
 symbol:symbol,
 timeframe:selectedTimeframe,
 style:$('style').value,
+strategy:getStrategy(),
 apiKey:key,
 balance:getBalance(),
 riskPct:getRiskPct()
@@ -550,7 +553,7 @@ showGate('Please log in again.');
 throw new Error('Login required.');
 }
 if(response.status===422){
-return {noSetup:true,message:data.error||'No qualifying setup',blocked:Boolean(data.blocked),reason:data.reason||data.error};
+return {noSetup:true,message:data.error||'No qualifying setup',blocked:Boolean(data.blocked),reason:data.reason||data.error,readings:data.readings||null,forecasts:data.forecasts||null,strategy:data.strategy||'scanner'};
 }
 if(!response.ok){
 throw new Error(data.error||'Signal request failed: '+response.status);
@@ -562,6 +565,29 @@ function getBreakdownIcon(dir){
 if(dir==='BUY')return '↗';
 if(dir==='SELL')return '↘';
 return '—';
+}
+
+function renderReadings(list){
+const vals=list||[];
+$('readings').innerHTML=vals.map((v,i)=>`
+<div class="reading"><div class="ricon">${['⌁','⌁','ϟ','◉','↕','／','◷','✓'][i]||'⌁'}</div>
+<div><b>${escapeHTML(v.name)}</b><small>${escapeHTML(v.value)}</small></div></div>
+`).join('');
+return vals;
+}
+function renderForecasts(list){
+const forecasts=list||[];
+$('forecastReadings').innerHTML=forecasts.map(f=>{
+const dir=f.direction||'MIXED';
+const icon=getBreakdownIcon(dir);
+const scoreText=f.score!==undefined?('Score: '+f.score):'';
+const rsiText=f.rsi!==undefined?(' · RSI: '+Number(f.rsi).toFixed(1)):'';
+return `
+<div class="reading"><div class="ricon">${icon}</div><div>
+<b>${escapeHTML(f.timeframe)} · ${escapeHTML(dir)}</b>
+<small>${scoreText}${rsiText}</small></div></div>`;
+}).join('');
+return forecasts;
 }
 
 function showSignal(data){
@@ -580,23 +606,9 @@ $('signalExtra').textContent=extra.join(' · ');
 $(id).classList.toggle('on',data.confidence>=((i+1)*30));
 });
 
-const vals=data.readings||[];
-$('readings').innerHTML=vals.map((v,i)=>`
-<div class="reading"><div class="ricon">${['⌁','⌁','ϟ','◉','↕','／','◷','✓'][i]||'⌁'}</div>
-<div><b>${escapeHTML(v.name)}</b><small>${escapeHTML(v.value)}</small></div></div>
-`).join('');
+const vals=renderReadings(data.readings||[]);
 
-const forecasts=data.forecasts||[];
-$('forecastReadings').innerHTML=forecasts.map(f=>{
-const dir=f.direction||'MIXED';
-const icon=getBreakdownIcon(dir);
-const scoreText=f.score!==undefined?('Score: '+f.score):'';
-const rsiText=f.rsi!==undefined?(' · RSI: '+Number(f.rsi).toFixed(1)):'';
-return `
-<div class="reading"><div class="ricon">${icon}</div><div>
-<b>${escapeHTML(f.timeframe)} · ${escapeHTML(dir)}</b>
-<small>${scoreText}${rsiText}</small></div></div>`;
-}).join('');
+const forecasts=renderForecasts(data.forecasts||[]);
 
 $('count').textContent=vals.length+' of 8';
 $('status').textContent='Market data received · '+escapeHTML(data.symbol||pair)+' · '+new Date().toLocaleTimeString();
@@ -625,6 +637,7 @@ const data=await requestSignal(pair);
 if(data.noSetup){
 if(!isAuto){
 resetSignalUI(data.blocked?(data.reason||data.message||'Signal blocked by filter'):undefined);
+if(Array.isArray(data.readings)&&data.readings.length){const v=renderReadings(data.readings);renderForecasts(data.forecasts||[]);$('count').textContent=v.length+' of 8';}
 stopExpiryTimer();
 expiryEndsAt=0;
 $('expiryBar').classList.remove('expired');
@@ -739,6 +752,29 @@ $('allScanStatus').textContent=
 
 setupAutoRefresh();
 
+// ---------- Strategy selection ----------
+let serverDefaultStrategy='scanner';
+function getStrategy(){
+const v=localStorage.getItem('gptStrategy');
+return (v==='london'||v==='scanner')?v:serverDefaultStrategy;
+}
+function updateStrategyNote(){
+const n=$('backtestNote');
+if(!n)return;
+n.textContent=getStrategy()==='london'
+?'Replays the London open breakout on past 15-minute candles: Asian range 00:00-07:00 UTC, first break between 07:00 and 10:00 UTC, stop on the other side of the range, target 1R, exit by 21:00 UTC. Only closed candles are used. Default spread is 1 pip (1.5 for USD/JPY).'
+:'Replays the live rule (chosen timeframe agrees and at least 3 of 7 timeframes agree) on past candles for the chosen pair and timeframe. Higher timeframes only use candles that had already closed.';
+}
+$('strategy').value=getStrategy();
+updateStrategyNote();
+$('strategy').onchange=()=>{
+localStorage.setItem('gptStrategy',$('strategy').value);
+updateStrategyNote();
+currentActiveSignal=null;
+toast('Strategy: '+$('strategy').options[$('strategy').selectedIndex].text);
+};
+fetch('/api/health').then(r=>r.json()).then(d=>{if(d.defaultStrategy){serverDefaultStrategy=d.defaultStrategy;$('strategy').value=getStrategy();updateStrategyNote();}}).catch(()=>{});
+
 // ---------- Position sizing settings ----------
 function getBalance(){
 const v=Number(localStorage.getItem('gptBalance'));
@@ -784,9 +820,9 @@ localStorage.setItem('gptSignalHistory',JSON.stringify(list.slice(-200)));
 function recordSignal(data){
 const list=loadHistory();
 const time=data.signalTime||new Date().toISOString();
-const dup=list.find(x=>x.symbol===data.symbol&&x.timeframe===(data.timeframe||selectedTimeframe)&&x.signal===data.signal&&x.entry===data.entry&&x.stopLoss===data.stopLoss&&(Date.parse(time)-Date.parse(x.time))<6*3600*1000);
+const dup=list.find(x=>x.symbol===data.symbol&&x.timeframe===(data.timeframe||selectedTimeframe)&&(x.strategy||'scanner')===(data.strategy||'scanner')&&x.signal===data.signal&&x.entry===data.entry&&x.stopLoss===data.stopLoss&&(Date.parse(time)-Date.parse(x.time))<6*3600*1000);
 if(dup)return;
-list.push({id:String(Date.now())+Math.random().toString(16).slice(2,6),symbol:data.symbol,timeframe:data.timeframe||selectedTimeframe,time:time,signal:data.signal,entry:data.entry,stopLoss:data.stopLoss,takeProfit:data.takeProfit,confidence:data.confidence,outcome:'OPEN'});
+list.push({id:String(Date.now())+Math.random().toString(16).slice(2,6),symbol:data.symbol,timeframe:data.timeframe||selectedTimeframe,time:time,signal:data.signal,entry:data.entry,stopLoss:data.stopLoss,takeProfit:data.takeProfit,confidence:data.confidence,strategy:data.strategy||'scanner',outcome:'OPEN'});
 saveHistory(list);
 renderHistory();
 }
@@ -794,11 +830,12 @@ function renderHistory(){
 const list=loadHistory().slice().reverse();
 const wins=list.filter(x=>x.outcome==='WIN').length;
 const losses=list.filter(x=>x.outcome==='LOSS').length;
-const open=list.filter(x=>x.outcome!=='WIN'&&x.outcome!=='LOSS').length;
-$('historySummary').textContent=list.length?('Signals: '+list.length+' · Wins: '+wins+' · Losses: '+losses+' · Open/unknown: '+open+' · Win rate: '+((wins+losses)?((wins/(wins+losses))*100).toFixed(1)+'%':'—')):'No signals saved yet. Signals you receive are saved in this browser.';
+const eod=list.filter(x=>x.outcome==='EOD').length;
+const open=list.filter(x=>x.outcome!=='WIN'&&x.outcome!=='LOSS'&&x.outcome!=='EOD').length;
+$('historySummary').textContent=list.length?('Signals: '+list.length+' · Wins: '+wins+' · Losses: '+losses+' · Closed 21:00: '+eod+' · Open/unknown: '+open+' · Win rate: '+((wins+losses)?((wins/(wins+losses))*100).toFixed(1)+'%':'—')):'No signals saved yet. Signals you receive are saved in this browser.';
 $('historyList').innerHTML=list.slice(0,50).map(x=>{
 const cls=x.outcome==='WIN'?'win':x.outcome==='LOSS'?'loss':'open';
-const label=x.outcome==='WIN'?'TP hit':x.outcome==='LOSS'?'SL hit':x.outcome==='UNKNOWN'?'Unknown':'Open';
+const label=x.outcome==='WIN'?'TP hit':x.outcome==='LOSS'?'SL hit':x.outcome==='EOD'?'Closed 21:00 UTC':x.outcome==='UNKNOWN'?'Unknown':'Open';
 return '<div class="hist"><b>'+escapeHTML(x.symbol)+' · '+escapeHTML(x.timeframe)+' · '+escapeHTML(x.signal)+' <span class="'+cls+'">'+label+'</span></b><small>'+escapeHTML(new Date(x.time).toLocaleString())+'<br>Entry '+escapeHTML(x.entry)+' · SL '+escapeHTML(x.stopLoss)+' · TP '+escapeHTML(x.takeProfit)+(x.openPips!==undefined&&x.openPips!==null&&x.outcome==='OPEN'?' · now '+(x.openPips>0?'+':'')+escapeHTML(x.openPips)+' pips':'')+'</small></div>';
 }).join('');
 }
@@ -807,7 +844,7 @@ const list=loadHistory();
 if(!list.length){toast('No signals in history');return;}
 $('historySummary').textContent='Checking outcomes…';
 try{
-const res=await fetch('/api/history/check',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+authToken},body:JSON.stringify({apiKey:getApiKey(),signals:list.map(x=>({id:x.id,symbol:x.symbol,timeframe:x.timeframe,time:x.time,signal:x.signal,entry:x.entry,stopLoss:x.stopLoss,takeProfit:x.takeProfit}))})});
+const res=await fetch('/api/history/check',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+authToken},body:JSON.stringify({apiKey:getApiKey(),signals:list.map(x=>({id:x.id,symbol:x.symbol,timeframe:x.timeframe,time:x.time,signal:x.signal,strategy:x.strategy||'scanner',entry:x.entry,stopLoss:x.stopLoss,takeProfit:x.takeProfit}))})});
 const data=await res.json();
 if(res.status===401&&data.loginRequired){showGate('Please log in again.');return;}
 if(!res.ok)throw new Error(data.error||'History check failed');
@@ -828,11 +865,11 @@ renderHistory();
 $('runBacktest').onclick=async()=>{
 const btn=$('runBacktest');
 btn.disabled=true;
-$('backtestStatus').textContent='Running backtest for '+pair+' · '+selectedTimeframe+'… This can take a minute on the first run.';
+$('backtestStatus').textContent='Running backtest for '+pair+' · '+(getStrategy()==='london'?'London open breakout (15m)':selectedTimeframe)+'… This can take a minute on the first run.';
 $('backtestResults').innerHTML='';
 try{
 const spread=$('btSpread').value.trim();
-const params=new URLSearchParams({symbol:pair,timeframe:selectedTimeframe});
+const params=new URLSearchParams({symbol:pair,timeframe:selectedTimeframe,strategy:getStrategy()});
 if(spread!=='')params.set('spread',spread);
 const key=getApiKey();
 if(key)params.set('apiKey',key);
@@ -841,7 +878,7 @@ const data=await res.json();
 if(res.status===401&&data.loginRequired){showGate('Please log in again.');throw new Error('Login required.');}
 if(!res.ok)throw new Error(data.error||'Backtest failed');
 const fmt=t=>t?new Date(t).toLocaleString():'—';
-$('backtestStatus').textContent=data.symbol+' · '+data.timeframe+' · spread '+data.spreadPips+' pips · '+fmt(data.periodFrom)+' → '+fmt(data.periodTo);
+$('backtestStatus').textContent=data.symbol+' · '+(data.strategy==='london'?'London open breakout · 15min':data.timeframe)+' · spread '+data.spreadPips+' pips · '+fmt(data.periodFrom)+' → '+fmt(data.periodTo);
 const cells=[
 ['Trades',data.totalTrades],
 ['Win rate',data.winRate],
