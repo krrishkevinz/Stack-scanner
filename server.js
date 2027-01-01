@@ -596,6 +596,245 @@ async function positionSize(symbol, entry, slPips, balance, riskPct, apiKey) {
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Strategy: London open breakout (15m candles)
+// Asian range 00:00-07:00 UTC. Enter on the first break of the range high/low
+// between 07:00 and 10:00 UTC. SL on the opposite side of the range, TP at 1R.
+// Close any open trade at 21:00 UTC. Skip days whose Asian range is more than
+// 1.5x the median of the previous 20 Asian ranges. One trade per day.
+// ---------------------------------------------------------------------------
+const DEFAULT_STRATEGY = String(process.env.STRATEGY || "scanner").trim().toLowerCase() === "london" ? "london" : "scanner";
+
+function resolveStrategy(value) {
+  const s = String(value || "").trim().toLowerCase();
+  if (s === "london" || s === "scanner") return s;
+  return DEFAULT_STRATEGY;
+}
+
+function londonSpreadPips(symbol) {
+  return symbol === "USD/JPY" ? 1.5 : defaultSpreadPips(symbol);
+}
+
+const L_HOUR = 3600000;
+function utcDayStart(ms) { return Math.floor(ms / 86400000) * 86400000; }
+
+// Groups closed 15m candles by UTC day and computes each day's Asian range.
+function londonDays(chrono) {
+  const days = new Map();
+  for (const c of chrono) {
+    const k = utcDayStart(c.t);
+    if (!days.has(k)) days.set(k, []);
+    days.get(k).push(c);
+  }
+  const out = [];
+  for (const k of [...days.keys()].sort((a, b) => a - b)) {
+    const bars = days.get(k);
+    const dow = new Date(k).getUTCDay();
+    if (dow === 0 || dow === 6) continue;
+    const asian = bars.filter(b => b.t < k + 7 * L_HOUR);
+    const day = { k, bars, asian, complete: false, hi: null, lo: null, range: null, skipWide: false, median: null };
+    // Asian session complete once a candle at or after 07:00 exists, or the day is over.
+    const asianDone = bars.some(b => b.t >= k + 7 * L_HOUR);
+    if (asian.length >= 20 && asianDone) {
+      day.complete = true;
+      day.hi = Math.max(...asian.map(b => b.high));
+      day.lo = Math.min(...asian.map(b => b.low));
+      day.range = day.hi - day.lo;
+    }
+    out.push(day);
+  }
+  const done = out.filter(d => d.complete);
+  for (let i = 0; i < done.length; i++) {
+    if (i < 20) { done[i].skipWide = true; done[i].warmup = true; continue; }
+    const prior = done.slice(i - 20, i).map(d => d.range).sort((a, b) => a - b);
+    const median = prior[10];
+    done[i].median = median;
+    done[i].skipWide = !(done[i].range > 0) || done[i].range > 1.5 * median;
+  }
+  return out;
+}
+
+// Finds the day's breakout trade, if any, and follows it until SL, TP or 21:00 UTC.
+// untilMs: only candles closed by this time are considered.
+function londonTradeForDay(day, symbol) {
+  if (!day.complete) return { state: "asian" };
+  if (day.warmup) return { state: "warmup" };
+  if (day.skipWide) return { state: "wide" };
+  const k = day.k;
+  const win = day.bars.filter(b => b.t >= k + 7 * L_HOUR && b.t < k + 10 * L_HOUR);
+  let dir = null, entry = null, idx = -1;
+  for (let j = 0; j < win.length; j++) {
+    const b = win[j];
+    const up = b.high > day.hi, dn = b.low < day.lo;
+    if (up && dn) return { state: "both" };
+    if (up) { dir = "BUY"; entry = Math.max(day.hi, b.open); idx = j; break; }
+    if (dn) { dir = "SELL"; entry = Math.min(day.lo, b.open); idx = j; break; }
+  }
+  const windowOver = day.bars.some(b => b.t >= k + 10 * L_HOUR);
+  if (!dir) return { state: windowOver ? "nobreak" : "waiting" };
+  const risk = dir === "BUY" ? entry - day.lo : day.hi - entry;
+  if (!(risk > 0)) return { state: "nobreak" };
+  const sl = dir === "BUY" ? entry - risk : entry + risk;
+  const tp = dir === "BUY" ? entry + risk : entry - risk;
+  const after = day.bars.filter(b => b.t >= win[idx].t && b.t < k + 21 * L_HOUR);
+  let outcome = "OPEN", exit = null, exitT = null;
+  for (let j = 0; j < after.length; j++) {
+    const b = after[j];
+    if (dir === "BUY") {
+      if (b.low <= sl) { outcome = "SL"; exit = sl; exitT = b.t; break; }
+      if (j > 0 && b.high >= tp) { outcome = "TP"; exit = tp; exitT = b.t; break; }
+    } else {
+      if (b.high >= sl) { outcome = "SL"; exit = sl; exitT = b.t; break; }
+      if (j > 0 && b.low <= tp) { outcome = "TP"; exit = tp; exitT = b.t; break; }
+    }
+  }
+  const dayClosed = day.bars.some(b => b.t >= k + 21 * L_HOUR);
+  if (outcome === "OPEN" && dayClosed && after.length) {
+    outcome = "EOD"; exit = after.at(-1).close; exitT = after.at(-1).t;
+  }
+  return { state: "trade", dir, entry, sl, tp, risk, breakT: win[idx].t, outcome, exit, exitT };
+}
+
+async function computeLondonSignal(symbol, apiKey, opts = {}) {
+  const balance = Number(opts.balance) || 0;
+  const riskPct = opts.riskPct === undefined || opts.riskPct === "" ? 1 : Number(opts.riskPct);
+  const raw = await getCandles(symbol, "15min", apiKey, 5000);
+  const chrono = closedOnly(toChronological(raw, "15min"));
+  const days = londonDays(chrono);
+  const now = Date.now();
+  const today = utcDayStart(now);
+  const pip = pipSize(symbol);
+  const precision = pricePrecision(chrono.length ? chrono.at(-1).close : 1, symbol);
+  const session = sessionAt(now);
+  const fmt = v => v.toFixed(precision);
+
+  const day = days.find(d => d.k === today);
+  const base = { symbol, strategy: "london", timeframe: "15min", session: session.label };
+  const readingsBase = d => ([
+    { name: "Asian range high", value: d && d.hi !== null ? fmt(d.hi) : "—" },
+    { name: "Asian range low", value: d && d.lo !== null ? fmt(d.lo) : "—" },
+    { name: "Asian range size", value: d && d.range !== null ? (d.range / pip).toFixed(1) + " pips" : "—" },
+    { name: "Median of last 20 ranges", value: d && d.median ? (d.median / pip).toFixed(1) + " pips" : "—" },
+    { name: "Entry window", value: "07:00-10:00 UTC" },
+    { name: "Exit", value: "SL other side of range, TP 1R, close 21:00 UTC" },
+    { name: "Session", value: session.label },
+    { name: "Strategy", value: "London open breakout" }
+  ]);
+  const noSetup = (reason, d) => ({ status: 422, body: { ...base, readings: readingsBase(d), forecasts: [], error: reason, reason } });
+
+  const dow = new Date(today).getUTCDay();
+  if (dow === 0 || dow === 6) return noSetup("No setup: weekend, the forex market is closed", null);
+  if (!day) return noSetup("No setup: no 15-minute candles for today yet", null);
+  const tr = londonTradeForDay(day, symbol);
+  if (tr.state === "asian") return noSetup("No setup: Asian range still forming (until 07:00 UTC)", day);
+  if (tr.state === "warmup") return noSetup("No setup: not enough history for the range filter", day);
+  if (tr.state === "wide") return noSetup("No setup: Asian range too wide (" + (day.range / pip).toFixed(1) + " pips vs median " + (day.median / pip).toFixed(1) + ")", day);
+  if (tr.state === "both") return noSetup("No setup: both sides of the Asian range broke in the same candle", day);
+  if (tr.state === "waiting") return noSetup("No setup: waiting for a break of the Asian range (07:00-10:00 UTC)", day);
+  if (tr.state === "nobreak") return noSetup("No setup: no break of the Asian range between 07:00 and 10:00 UTC", day);
+  if (tr.outcome !== "OPEN") {
+    const label = tr.outcome === "TP" ? "take profit hit" : tr.outcome === "SL" ? "stop loss hit" : "closed at 21:00 UTC";
+    return noSetup("No setup: today's " + tr.dir + " breakout is finished (" + label + ")", day);
+  }
+
+  const signal = tr.dir;
+  const slPips = tr.risk / pip;
+  const sizing = await positionSize(symbol, tr.entry, slPips, balance, riskPct, apiKey);
+  const readings = readingsBase(day);
+  readings[6] = { name: "Session", value: session.label + " · breakout at " + new Date(tr.breakT).toISOString().slice(11, 16) + " UTC" };
+  return {
+    status: 200,
+    body: {
+      ...base,
+      candleTime: new Date(tr.breakT).toISOString(),
+      signal,
+      confidence: 60,
+      entry: fmt(tr.entry),
+      stopLoss: fmt(tr.sl),
+      takeProfit: fmt(tr.tp),
+      stopPips: slPips.toFixed(1),
+      targetPips: slPips.toFixed(1),
+      stopMethod: "SL = opposite side of the Asian range, TP = 1 x SL, exit by 21:00 UTC",
+      positionSize: sizing,
+      signalTime: new Date(now).toISOString(),
+      readings,
+      forecasts: []
+    }
+  };
+}
+
+async function runLondonBacktest(req, res) {
+  try {
+    const params = (req.method === "GET" ? req.query : req.body) || {};
+    const symbol = normaliseSymbol(params.symbol || "EUR/USD");
+    const apiKey = String(params.apiKey || params.apikey || SERVER_API_KEY).trim();
+    if (!symbol) return res.status(400).json({ error: "A symbol like EUR/USD is required" });
+    if (!apiKey) return res.status(400).json({ error: "API key required" });
+    const spreadPips = params.spread === undefined || params.spread === "" ? londonSpreadPips(symbol) : Number(params.spread);
+    if (!Number.isFinite(spreadPips) || spreadPips < 0 || spreadPips > 100) return res.status(400).json({ error: "Spread must be between 0 and 100 pips" });
+
+    const raw = await getCandles(symbol, "15min", apiKey, 5000);
+    const chrono = closedOnly(toChronological(raw, "15min"));
+    const days = londonDays(chrono);
+    const pip = pipSize(symbol);
+    const spread = spreadPips * pip;
+    const trades = [];
+    let skipped = 0;
+    for (const day of days) {
+      const tr = londonTradeForDay(day, symbol);
+      if (tr.state === "wide" || tr.state === "both") { skipped++; continue; }
+      if (tr.state !== "trade") continue;
+      const closed = tr.outcome !== "OPEN";
+      const exit = closed ? tr.exit : null;
+      const net = closed ? (tr.dir === "BUY" ? exit - tr.entry : tr.entry - exit) - spread : 0;
+      trades.push({
+        time: new Date(tr.breakT).toISOString(),
+        direction: tr.dir,
+        entry: tr.entry,
+        sl: tr.sl,
+        tp: tr.tp,
+        outcome: tr.outcome === "TP" ? "WIN" : tr.outcome === "SL" ? "LOSS" : tr.outcome,
+        netPips: closed ? Number((net / pip).toFixed(1)) : null,
+        r: closed ? Number((net / tr.risk).toFixed(3)) : null
+      });
+    }
+    const closedT = trades.filter(t => t.outcome !== "OPEN");
+    const wins = closedT.filter(t => t.netPips > 0).length;
+    const losses = closedT.length - wins;
+    const netPips = closedT.reduce((s, t) => s + t.netPips, 0);
+    const totalR = closedT.reduce((s, t) => s + t.r, 0);
+    let cum = 0, peak = 0, dd = 0;
+    for (const t of closedT) { cum += t.r; peak = Math.max(peak, cum); dd = Math.max(dd, peak - cum); }
+    const first = days.find(d => d.complete && !d.warmup);
+    res.json({
+      symbol,
+      strategy: "london",
+      timeframe: "15min",
+      rule: "London open breakout: Asian range 00:00-07:00 UTC, first break between 07:00 and 10:00 UTC, SL on the opposite side of the range, TP 1R, exit by 21:00 UTC, skip ranges wider than 1.5x the median of the previous 20.",
+      spreadPips,
+      periodFrom: first ? new Date(first.k).toISOString() : null,
+      periodTo: chrono.length ? new Date(chrono.at(-1).closeT).toISOString() : null,
+      skippedByFilters: skipped,
+      totalTrades: closedT.length,
+      wins, losses,
+      tpHits: closedT.filter(t => t.outcome === "WIN").length,
+      slHits: closedT.filter(t => t.outcome === "LOSS").length,
+      timeouts: closedT.filter(t => t.outcome === "EOD").length,
+      open: trades.length - closedT.length,
+      winRate: (closedT.length ? (wins / closedT.length) * 100 : 0).toFixed(1) + "%",
+      expectancyR: closedT.length ? (totalR / closedT.length).toFixed(3) : "0.000",
+      totalR: totalR.toFixed(2),
+      netPips: netPips.toFixed(1),
+      maxDrawdownR: dd.toFixed(1),
+      trades: trades.slice(-50),
+      note: "Uses 15-minute candles. Wins = closed trades with net pips > 0 after spread. 'timeout' = closed at 21:00 UTC. If SL and TP are both touched in one candle, SL is assumed first. One request gives about 7 weeks of 15-minute data, so treat small samples with caution. Past results do not predict future results."
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Live signal computation (shared by the UI and the Telegram scanner)
 // ---------------------------------------------------------------------------
@@ -712,6 +951,7 @@ app.get("/api/health", (req, res) => {
     passwordConfigured: Boolean(APP_PASSWORD),
     serverApiKeyConfigured: Boolean(SERVER_API_KEY),
     telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID),
+    defaultStrategy: DEFAULT_STRATEGY,
     scanner: scannerState.enabled ? { enabled: true, intervalMinutes: SCAN_INTERVAL_MINUTES, lastRun: scannerState.lastRun, lastResult: scannerState.lastResult } : { enabled: false }
   });
 });
@@ -754,9 +994,13 @@ app.post("/api/signal", requireAuth, async (req, res) => {
     if (!apiKey) {
       return res.status(400).json({ error: "Twelve Data API key is required. Add it in Settings, or set TWELVE_DATA_API_KEY on the server." });
     }
-    if (!TIMEFRAMES.includes(selected)) return res.status(400).json({ error: "Unsupported timeframe" });
+    const strategy = resolveStrategy(body.strategy);
+    if (strategy === "scanner" && !TIMEFRAMES.includes(selected)) return res.status(400).json({ error: "Unsupported timeframe" });
 
-    const out = await computeSignal(symbol, selected, apiKey, { balance: body.balance, riskPct: body.riskPct });
+    const out = strategy === "london"
+      ? await computeLondonSignal(symbol, apiKey, { balance: body.balance, riskPct: body.riskPct })
+      : await computeSignal(symbol, selected, apiKey, { balance: body.balance, riskPct: body.riskPct });
+    if (out.body && !out.body.strategy) out.body.strategy = "scanner";
     res.status(out.status).json(out.body);
   } catch (error) {
     sendError(res, error);
@@ -772,6 +1016,7 @@ const MAX_HOLD_MINUTES = { "1min": 30, "5min": 200, "15min": 600, "30min": 1200,
 async function runBacktest(req, res) {
   try {
     const params = (req.method === "GET" ? req.query : req.body) || {};
+    if (resolveStrategy(params.strategy) === "london") return runLondonBacktest(req, res);
     const symbol = normaliseSymbol(params.symbol || "EUR/USD");
     const selected = params.timeframe || "1h";
     const apiKey = String(params.apiKey || params.apikey || SERVER_API_KEY).trim();
@@ -945,8 +1190,9 @@ async function checkHistory(req, res) {
       const time = Date.parse(s.time);
       const entry = Number(s.entry), sl = Number(s.stopLoss), tp = Number(s.takeProfit);
       const direction = s.signal === "SELL" ? "SELL" : "BUY";
+      const strat = s.strategy === "london" ? "london" : "scanner";
       const ok = symbol && tf && Number.isFinite(time) && [entry, sl, tp].every(Number.isFinite);
-      const item = { id: s.id ?? idx, symbol, timeframe: tf, time, entry, sl, tp, direction, ok };
+      const item = { id: s.id ?? idx, symbol, timeframe: tf, time, entry, sl, tp, direction, ok, strat };
       if (ok) {
         const key = symbol + "|" + tf;
         if (!groups.has(key)) groups.set(key, []);
@@ -969,7 +1215,9 @@ async function checkHistory(req, res) {
       for (const it of items) {
         if (it.time < earliest) { it.outcome = "UNKNOWN"; it.detail = "Signal is older than the available candle history"; continue; }
         // Candles that opened at or after the signal time.
-        const after = chrono.filter(c => c.t >= it.time);
+        // London breakout trades are closed at 21:00 UTC on the day of the signal.
+        const londonEnd = it.strat === "london" ? utcDayStart(it.time) + 21 * 3600000 : Infinity;
+        const after = chrono.filter(c => c.t >= it.time && c.t < londonEnd);
         let outcome = "OPEN";
         let hitTime = null;
         for (const c of after) {
@@ -979,6 +1227,18 @@ async function checkHistory(req, res) {
           } else {
             if (c.high >= it.sl) { outcome = "LOSS"; hitTime = c.t; break; }
             if (c.low <= it.tp) { outcome = "WIN"; hitTime = c.t; break; }
+          }
+        }
+        if (outcome === "OPEN" && it.strat === "london") {
+          // London breakout trades are closed at 21:00 UTC on the day of the signal.
+          const dayEnd = utcDayStart(it.time) + 21 * 3600000;
+          const lastBefore = chrono.filter(c => c.t < dayEnd).at(-1);
+          if (chrono.some(c => c.t >= dayEnd) && lastBefore && lastBefore.t >= it.time) {
+            outcome = "EOD";
+            hitTime = lastBefore.t;
+            const pipE = pipSize(symbol);
+            const mv = it.direction === "BUY" ? lastBefore.close - it.entry : it.entry - lastBefore.close;
+            it.eodPips = Number((mv / pipE).toFixed(1));
           }
         }
         it.outcome = outcome;
@@ -1000,6 +1260,7 @@ async function checkHistory(req, res) {
         detail: it.detail || (it.symbol && it.timeframe ? errors[it.symbol + "|" + it.timeframe] : "Invalid signal record") || null,
         hitTime: it.hitTime || null,
         lastPrice: it.lastPrice ?? null,
+        eodPips: it.eodPips ?? null,
         openPips: it.openPips ?? null
       }))
     });
@@ -1042,10 +1303,12 @@ async function scannerRun() {
     for (const pairRaw of SCAN_PAIRS) {
       const symbol = normaliseSymbol(pairRaw);
       if (!symbol) continue;
-      for (const tf of SCAN_TIMEFRAMES) {
+      for (const tf of (DEFAULT_STRATEGY === "london" ? ["15min"] : SCAN_TIMEFRAMES)) {
         if (!TIMEFRAMES.includes(tf)) continue;
         try {
-          const out = await computeSignal(symbol, tf, SERVER_API_KEY, { balance: 0 });
+          const out = DEFAULT_STRATEGY === "london"
+            ? await computeLondonSignal(symbol, SERVER_API_KEY, { balance: 0 })
+            : await computeSignal(symbol, tf, SERVER_API_KEY, { balance: 0 });
           if (out.status !== 200) continue;
           found++;
           const b = out.body;
@@ -1053,7 +1316,7 @@ async function scannerRun() {
           const key = symbol + "|" + tf + "|" + b.signal + "|" + b.candleTime;
           if (sentAlerts.has(key)) continue;
           const text = [
-            b.signal + " " + symbol + " (" + tf + ")",
+            b.signal + " " + symbol + " (" + (DEFAULT_STRATEGY === "london" ? "London open breakout" : tf) + ")",
             "Confidence: " + b.confidence + "%",
             "Entry: " + b.entry,
             "SL: " + b.stopLoss + " (" + b.stopPips + " pips)",
