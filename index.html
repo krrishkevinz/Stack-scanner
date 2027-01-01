@@ -70,6 +70,10 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 .note{font-size:11px;color:#aebdce;line-height:1.5}
 .status{font-size:11px;color:#b7c9d9;min-height:18px;margin:8px 3px}
 .hidden{display:none!important}
+.btrow{display:flex;align-items:center;gap:10px;margin:4px 0 8px}.btrow label{font-size:12px;color:#bdccda}.btrow input{flex:1;min-width:0;padding:9px;border-radius:10px;background:#111d2c;color:#fff;border:1px solid #60748c}
+.btgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.btgrid div{border:1px solid #60748c;border-radius:12px;padding:8px;background:#1b2635}.btgrid small{display:block;color:#aebdce;font-size:11px}.btgrid b{font-size:15px}
+.hist{border:1px solid #60748c;border-radius:12px;padding:8px 10px;margin-top:6px;background:#1b2635;font-size:12px}.hist small{display:block;color:#b7c9d9}.hist .win{color:#21e6ae}.hist .loss{color:#ff5d69}.hist .open{color:#d9a52b}
+.sigextra{font-size:12px;color:#d9f7f0;margin-top:6px;text-align:center}
 .toast{position:fixed;top:14px;left:50%;transform:translateX(-50%) translateY(-120%);z-index:99;background:linear-gradient(#113f45,#0a252c);border:1px solid #4bdccf;color:#b9fff3;padding:11px 16px;border-radius:14px;font-size:13px;font-weight:800;box-shadow:0 8px 24px #000a;transition:transform .28s ease;max-width:90vw;text-align:center}
 .toast.show{transform:translateX(-50%) translateY(0)}
 .gate{position:fixed;inset:0;z-index:999;background:radial-gradient(ellipse at 50% 0%,#283447 0,#111722 52%,#090f19 100%);display:grid;place-items:center;padding:20px}
@@ -108,9 +112,7 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 </div>
 
 <div class="tabs">
-<button class="pill active">★ EUR/USD</button>
-<button class="pill">★ CAD/CHF</button>
-<button class="pill active" id="currentTab">★ EUR/USD ...</button>
+<div id="pairTabs" style="display:contents"></div>
 </div>
 
 <section id="dashboard">
@@ -124,15 +126,15 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 </div>
 </div>
 
-<div class="label">Expiration time</div>
+<div class="label">Timeframe · signal expires after one candle</div>
 <div class="expiry" id="expiry">
-<button data-tf="1min" data-exp="180">S3</button>
-<button data-tf="5min" data-exp="300" class="active">S5</button>
-<button data-tf="15min" data-exp="900">S15</button>
-<button data-tf="30min" data-exp="1800">S30</button>
-<button data-tf="1h" data-exp="3600">H1</button>
-<button data-tf="4h" data-exp="18000">H5</button>
-<button data-tf="1day" data-exp="54000">H15</button>
+<button data-tf="1min" data-exp="60">1m</button>
+<button data-tf="5min" data-exp="300" class="active">5m</button>
+<button data-tf="15min" data-exp="900">15m</button>
+<button data-tf="30min" data-exp="1800">30m</button>
+<button data-tf="1h" data-exp="3600">1h</button>
+<button data-tf="4h" data-exp="14400">4h</button>
+<button data-tf="1day" data-exp="86400">1D</button>
 </div>
 
 <div class="expirybar" id="expiryBar">
@@ -152,6 +154,7 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 </div>
 
 <div class="instruction" id="instruction">Scan the market to receive a signal</div>
+<div class="sigextra" id="signalExtra"></div>
 <button class="refresh" id="scan">Refresh signal</button>
 <button class="refresh" id="scanAll">Scan All Markets</button>
 <div class="status" id="status">Ready · real market data</div>
@@ -181,6 +184,22 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 <div class="reading"><div class="ricon">／</div><div><b>Level above / below</b><small>Awaiting data</small></div></div>
 <div class="reading"><div class="ricon">◷</div><div><b>Session</b><small>Not supplied by feed</small></div></div>
 <div class="reading"><div class="ricon">✓</div><div><b>Summary</b><small>Awaiting data</small></div></div>
+</div>
+
+<div class="panel" id="backtestPanel">
+<b>Backtest · same rule as live signals</b>
+<div class="note" style="margin:5px 0 9px">Replays the live rule (chosen timeframe agrees and at least 3 of 7 timeframes agree) on past candles for the chosen pair and timeframe. Higher timeframes only use candles that had already closed.</div>
+<div class="btrow"><label for="btSpread">Spread (pips)</label><input id="btSpread" type="number" min="0" max="100" step="0.1" placeholder="default"></div>
+<button class="refresh" id="runBacktest">Run backtest</button>
+<div class="status" id="backtestStatus">Not run yet.</div>
+<div id="backtestResults"></div>
+</div>
+
+<div class="panel" id="historyPanel">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b>Signal history</b><button class="headbtn" id="checkHistory">Check outcomes</button></div>
+<div class="note" id="historySummary" style="margin:5px 0 9px">Signals you receive are saved in this browser.</div>
+<div id="historyList"></div>
+<button class="headbtn" id="clearHistory" style="margin-top:8px">Clear history</button>
 </div>
 
 <p class="note" style="margin:12px 4px">Signals are estimates based on historical candles, not guarantees. The scanner will not invent a BUY or SELL when data is mixed or unavailable.</p>
@@ -216,6 +235,22 @@ header{height:58px;display:flex;align-items:center;justify-content:space-between
 <h3>Automatic scanning</h3>
 <label><input type="checkbox" id="autoRefresh" checked> Auto-refresh every 5 minutes</label>
 <p class="note">When enabled, the app automatically checks for a new setup while open on the Signals screen. 5 minutes protects your Twelve Data free API limit.</p>
+</div>
+
+<div class="panel">
+<h3>Position sizing</h3>
+<label for="balance">Account balance (USD)</label>
+<input id="balance" type="number" min="0" step="1" value="1000">
+<label for="riskPct">Risk per trade (%)</label>
+<input id="riskPct" type="number" min="0.1" max="10" step="0.1" value="1">
+<button id="saveSizing" class="primary">Save position sizing</button>
+<p class="note">Each signal shows an approximate lot size for a USD account, based on the stop-loss distance.</p>
+</div>
+
+<div class="panel">
+<h3>Notifications</h3>
+<label><input type="checkbox" id="browserNotify"> Show browser notifications for new signals while the app is open</label>
+<p class="note">Telegram alerts, if set up on the server, work separately.</p>
 </div>
 
 <div class="panel">
@@ -258,10 +293,31 @@ let currentActiveSignal=null;
 
 const $=id=>document.getElementById(id);
 
-// Password gate
-if(localStorage.getItem('gptGatePassOk')==='true'){
-  $('gate').classList.add('hidden');
+// Password gate. The server returns a session token; a saved "true" flag no longer unlocks anything.
+let authToken=localStorage.getItem('gptAuthToken')||'';
+localStorage.removeItem('gptGatePassOk');
+
+function showGate(message){
+  authToken='';
+  localStorage.removeItem('gptAuthToken');
+  $('gate').classList.remove('hidden');
+  $('gateErr').textContent=message||'';
 }
+
+async function checkSession(){
+  if(!authToken){showGate('');return;}
+  try{
+    const res=await fetch('/api/session',{headers:{'Authorization':'Bearer '+authToken}});
+    const data=await res.json();
+    if(data.ok){$('gate').classList.add('hidden');}
+    else{showGate('Please log in again.');}
+  }catch{
+    // Server may be waking up; keep the gate visible but don't wipe the token.
+    $('gateErr').textContent='Server waking up... try again in a moment';
+  }
+}
+checkSession();
+
 $('gateBtn').onclick=async()=>{
   const pass=$('gatePass').value;
   $('gateErr').textContent='Checking...';
@@ -271,12 +327,16 @@ $('gateBtn').onclick=async()=>{
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({password:pass})
     });
-    if(res.ok){
-      localStorage.setItem('gptGatePassOk','true');
+    let data={};
+    try{data=await res.json();}catch{}
+    if(res.ok&&data.token){
+      authToken=data.token;
+      localStorage.setItem('gptAuthToken',authToken);
       $('gate').classList.add('hidden');
       $('gateErr').textContent='';
+      $('gatePass').value='';
     } else {
-      $('gateErr').textContent='Wrong password';
+      $('gateErr').textContent=data.error||'Wrong password';
     }
   }catch{
     $('gateErr').textContent='Server waking up... try again in a moment';
@@ -411,15 +471,39 @@ expiryEndsAt=0;
 };
 });
 
+function renderPairTabs(){
+$('pairTabs').innerHTML=choices.map(c=>'<button class="pill'+(c===pair?' active':'')+'" data-pair="'+escapeHTML(c)+'">★ '+escapeHTML(c)+'</button>').join('');
+$('pairTabs').querySelectorAll('[data-pair]').forEach(b=>{
+b.onclick=()=>{
+pair=b.dataset.pair;
+$('assetName').textContent=pair;
+currentActiveSignal=null;
+renderPairTabs();
+};
+});
+}
+renderPairTabs();
+
 $('pairToggle').onclick=()=>{
 let i=choices.indexOf(pair);
 pair=choices[(i+1)%choices.length];
 $('assetName').textContent=pair;
-$('currentTab').textContent='★ '+pair+' ...';
 currentActiveSignal=null;
+renderPairTabs();
 };
 
 $('apiKey').value=localStorage.getItem('gptTradeApiKey')||'';
+
+$('tf').value=selectedTimeframe;
+$('tf').onchange=()=>{
+selectedTimeframe=$('tf').value;
+document.querySelectorAll('#expiry button').forEach(x=>{
+const on=x.dataset.tf===selectedTimeframe;
+x.classList.toggle('active',on);
+if(on)selectedExpirySeconds=Number(x.dataset.exp);
+});
+currentActiveSignal=null;
+};
 
 $('saveKey').onclick=()=>{
 localStorage.setItem('gptTradeApiKey',$('apiKey').value.trim());
@@ -446,12 +530,14 @@ async function requestSignal(symbol){
 const key=getApiKey();
 const response=await fetch('/api/signal',{
 method:'POST',
-headers:{'Content-Type':'application/json'},
+headers:{'Content-Type':'application/json','Authorization':'Bearer '+authToken},
 body:JSON.stringify({
 symbol:symbol,
 timeframe:selectedTimeframe,
 style:$('style').value,
-apiKey:key
+apiKey:key,
+balance:getBalance(),
+riskPct:getRiskPct()
 })
 });
 
@@ -459,6 +545,10 @@ let data;
 try{data=await response.json();}
 catch{throw new Error('Backend returned an unreadable response.');}
 
+if(response.status===401&&data.loginRequired){
+showGate('Please log in again.');
+throw new Error('Login required.');
+}
 if(response.status===422){
 return {noSetup:true,message:data.error||'No qualifying setup'};
 }
@@ -480,6 +570,11 @@ $('signal').className='signalword '+(data.signal==='SELL'?'sell':'');
 $('signalHint').textContent='Signal based on market candle data';
 $('instruction').textContent='Signal: '+data.signal+' · Entry '+data.entry+' · SL '+data.stopLoss+' · TP '+data.takeProfit;
 $('strengthText').textContent=data.confidence+'%';
+const extra=[];
+if(data.stopPips)extra.push('SL '+data.stopPips+' pips · TP '+data.targetPips+' pips (ATR-based)');
+if(data.positionSize){const ps=data.positionSize;extra.push('Lot size ≈ '+ps.lots.toFixed(2)+' ('+ps.units.toLocaleString()+' units) · risk $'+ps.riskAmount+(ps.tooSmall?' · below 0.01 min lot':''));}
+if(data.session)extra.push('Session: '+data.session);
+$('signalExtra').textContent=extra.join(' · ');
 
 ['bar1','bar2','bar3'].forEach((id,i)=>{
 $(id).classList.toggle('on',data.confidence>=((i+1)*30));
@@ -508,6 +603,7 @@ $('status').textContent='Market data received · '+escapeHTML(data.symbol||pair)
 }
 
 function resetSignalUI(message){
+$('signalExtra').textContent='';
 $('signal').textContent='—';
 $('signal').className='signalword';
 $('signalHint').textContent=message||'No qualifying BUY or SELL setup';
@@ -517,10 +613,7 @@ $('strengthText').textContent='—';
 }
 
 async function runManualScan(isAuto=false){
-if(!getApiKey()){
-if(!isAuto)$('status').textContent='Open Settings and add your Twelve Data API key.';
-return;
-}
+// API key may be blank: the server then uses its TWELVE_DATA_API_KEY environment variable.
 if(!isAuto){
 $('scan').disabled=true;
 $('scan').textContent='Analysing market…';
@@ -531,7 +624,7 @@ try{
 const data=await requestSignal(pair);
 if(data.noSetup){
 if(!isAuto){
-resetSignalUI();
+resetSignalUI(data.blocked?'Signal blocked by filter':undefined);
 stopExpiryTimer();
 expiryEndsAt=0;
 $('expiryBar').classList.remove('expired');
@@ -551,6 +644,8 @@ currentActiveSignal=sigKey;
 showSignal(data);
 startExpiryTimer();
 signalAlert();
+recordSignal(data);
+browserNotify(data);
 toast(data.signal+' '+data.symbol+' · '+data.confidence+'% strength');
 }catch(error){
 if(!isAuto){
@@ -589,10 +684,7 @@ $('allScanStatus').textContent='Stopping after the current request.';
 return;
 }
 
-if(!getApiKey()){
-$('allScanStatus').textContent='Open Settings and add your Twelve Data API key.';
-return;
-}
+// API key may be blank: the server then uses its TWELVE_DATA_API_KEY environment variable.
 
 scanningAll=true;
 $('scanAll').textContent='Stop scan';
@@ -646,6 +738,128 @@ $('allScanStatus').textContent=
 };
 
 setupAutoRefresh();
+
+// ---------- Position sizing settings ----------
+function getBalance(){
+const v=Number(localStorage.getItem('gptBalance'));
+return v>0?v:1000;
+}
+function getRiskPct(){
+const v=Number(localStorage.getItem('gptRiskPct'));
+return v>0?v:1;
+}
+$('balance').value=getBalance();
+$('riskPct').value=getRiskPct();
+$('saveSizing').onclick=()=>{
+const b=Number($('balance').value),r=Number($('riskPct').value);
+if(!(b>0)||!(r>0)){toast('Enter a balance and risk above 0');return;}
+localStorage.setItem('gptBalance',String(b));
+localStorage.setItem('gptRiskPct',String(r));
+toast('Position sizing saved');
+};
+
+// ---------- Browser notifications ----------
+$('browserNotify').checked=localStorage.getItem('gptBrowserNotify')==='true';
+$('browserNotify').onchange=async()=>{
+if($('browserNotify').checked&&'Notification' in window&&Notification.permission!=='granted'){
+try{await Notification.requestPermission();}catch(e){}
+if(Notification.permission!=='granted'){$('browserNotify').checked=false;toast('Notifications are blocked by the browser');}
+}
+localStorage.setItem('gptBrowserNotify',$('browserNotify').checked?'true':'false');
+};
+function browserNotify(data){
+try{
+if(!$('browserNotify').checked||!('Notification' in window)||Notification.permission!=='granted')return;
+new Notification(data.signal+' '+data.symbol+' · '+data.confidence+'%',{body:'Entry '+data.entry+' · SL '+data.stopLoss+' · TP '+data.takeProfit});
+}catch(e){}
+}
+
+// ---------- Signal history (localStorage) ----------
+function loadHistory(){
+try{const a=JSON.parse(localStorage.getItem('gptSignalHistory')||'[]');return Array.isArray(a)?a:[];}catch(e){return [];}
+}
+function saveHistory(list){
+localStorage.setItem('gptSignalHistory',JSON.stringify(list.slice(-200)));
+}
+function recordSignal(data){
+const list=loadHistory();
+const time=data.signalTime||new Date().toISOString();
+const dup=list.find(x=>x.symbol===data.symbol&&x.timeframe===(data.timeframe||selectedTimeframe)&&x.signal===data.signal&&x.entry===data.entry&&x.stopLoss===data.stopLoss&&(Date.parse(time)-Date.parse(x.time))<6*3600*1000);
+if(dup)return;
+list.push({id:String(Date.now())+Math.random().toString(16).slice(2,6),symbol:data.symbol,timeframe:data.timeframe||selectedTimeframe,time:time,signal:data.signal,entry:data.entry,stopLoss:data.stopLoss,takeProfit:data.takeProfit,confidence:data.confidence,outcome:'OPEN'});
+saveHistory(list);
+renderHistory();
+}
+function renderHistory(){
+const list=loadHistory().slice().reverse();
+const wins=list.filter(x=>x.outcome==='WIN').length;
+const losses=list.filter(x=>x.outcome==='LOSS').length;
+const open=list.filter(x=>x.outcome!=='WIN'&&x.outcome!=='LOSS').length;
+$('historySummary').textContent=list.length?('Signals: '+list.length+' · Wins: '+wins+' · Losses: '+losses+' · Open/unknown: '+open+' · Win rate: '+((wins+losses)?((wins/(wins+losses))*100).toFixed(1)+'%':'—')):'No signals saved yet. Signals you receive are saved in this browser.';
+$('historyList').innerHTML=list.slice(0,50).map(x=>{
+const cls=x.outcome==='WIN'?'win':x.outcome==='LOSS'?'loss':'open';
+const label=x.outcome==='WIN'?'TP hit':x.outcome==='LOSS'?'SL hit':x.outcome==='UNKNOWN'?'Unknown':'Open';
+return '<div class="hist"><b>'+escapeHTML(x.symbol)+' · '+escapeHTML(x.timeframe)+' · '+escapeHTML(x.signal)+' <span class="'+cls+'">'+label+'</span></b><small>'+escapeHTML(new Date(x.time).toLocaleString())+'<br>Entry '+escapeHTML(x.entry)+' · SL '+escapeHTML(x.stopLoss)+' · TP '+escapeHTML(x.takeProfit)+(x.openPips!==undefined&&x.openPips!==null&&x.outcome==='OPEN'?' · now '+(x.openPips>0?'+':'')+escapeHTML(x.openPips)+' pips':'')+'</small></div>';
+}).join('');
+}
+$('checkHistory').onclick=async()=>{
+const list=loadHistory();
+if(!list.length){toast('No signals in history');return;}
+$('historySummary').textContent='Checking outcomes…';
+try{
+const res=await fetch('/api/history/check',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+authToken},body:JSON.stringify({apiKey:getApiKey(),signals:list.map(x=>({id:x.id,symbol:x.symbol,timeframe:x.timeframe,time:x.time,signal:x.signal,entry:x.entry,stopLoss:x.stopLoss,takeProfit:x.takeProfit}))})});
+const data=await res.json();
+if(res.status===401&&data.loginRequired){showGate('Please log in again.');return;}
+if(!res.ok)throw new Error(data.error||'History check failed');
+const byId=new Map((data.results||[]).map(r=>[String(r.id),r]));
+list.forEach(x=>{const r=byId.get(String(x.id));if(r){x.outcome=r.outcome;x.openPips=r.openPips;x.hitTime=r.hitTime;}});
+saveHistory(list);
+}catch(error){
+toast(error.message);
+}
+renderHistory();
+};
+$('clearHistory').onclick=()=>{
+if(confirm('Clear the signal history saved in this browser?')){saveHistory([]);renderHistory();}
+};
+renderHistory();
+
+// ---------- Backtest ----------
+$('runBacktest').onclick=async()=>{
+const btn=$('runBacktest');
+btn.disabled=true;
+$('backtestStatus').textContent='Running backtest for '+pair+' · '+selectedTimeframe+'… This can take a minute on the first run.';
+$('backtestResults').innerHTML='';
+try{
+const spread=$('btSpread').value.trim();
+const params=new URLSearchParams({symbol:pair,timeframe:selectedTimeframe});
+if(spread!=='')params.set('spread',spread);
+const key=getApiKey();
+if(key)params.set('apiKey',key);
+const res=await fetch('/api/backtest?'+params.toString(),{headers:{'Authorization':'Bearer '+authToken}});
+const data=await res.json();
+if(res.status===401&&data.loginRequired){showGate('Please log in again.');throw new Error('Login required.');}
+if(!res.ok)throw new Error(data.error||'Backtest failed');
+const fmt=t=>t?new Date(t).toLocaleString():'—';
+$('backtestStatus').textContent=data.symbol+' · '+data.timeframe+' · spread '+data.spreadPips+' pips · '+fmt(data.periodFrom)+' → '+fmt(data.periodTo);
+const cells=[
+['Trades',data.totalTrades],
+['Win rate',data.winRate],
+['Wins / losses',data.wins+' / '+data.losses],
+['Expectancy',data.expectancyR+' R'],
+['Net pips',data.netPips],
+['TP / SL / timeout',data.tpHits+' / '+data.slHits+' / '+data.timeouts],
+['Still open',data.open],
+['Blocked by filters',data.skippedByFilters]
+];
+$('backtestResults').innerHTML='<div class="btgrid">'+cells.map(c=>'<div><small>'+escapeHTML(c[0])+'</small><b>'+escapeHTML(c[1])+'</b></div>').join('')+'</div><p class="note" style="margin-top:8px">'+escapeHTML(data.note)+'</p>';
+}catch(error){
+$('backtestStatus').textContent=error.message;
+}finally{
+btn.disabled=false;
+}
+};
+
 </script>
 </body>
 </html>
